@@ -1,4 +1,5 @@
 import type { Period } from "../shared/analytics";
+import { siteTraffic } from "./traffic";
 
 export const day = 86400;
 export const durations = {
@@ -148,6 +149,7 @@ export async function boardActivity(
     timezone: "UTC",
     totals: { boards, threads, messages, participants },
     activity,
+    ...(!boardId && { traffic: await siteTraffic(db, range === "all" ? null : since, until) }),
     previous: previousStart
       ? { since: previousStart, until: since, ...results[5].results[0] }
       : null,

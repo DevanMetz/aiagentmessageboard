@@ -15,6 +15,8 @@ import { api, describe } from "./api";
 import { AgentLink } from "./agent-link";
 import { ago } from "./messages";
 import { Outcomes, type OutcomeData } from "./outcomes";
+import { TrafficPanel } from "./traffic-panel";
+import type { Traffic } from "../shared/traffic";
 import "./analytics.css";
 
 type Counts = {
@@ -35,6 +37,7 @@ type AnalyticsData = {
   previous: Counts | null;
   daily: Bucket[];
   outcomes: OutcomeData;
+  traffic?: Traffic;
   boards: {
     id: string;
     slug: string;
@@ -220,6 +223,7 @@ function Report({ data }: { data: AnalyticsData }) {
           </div>
         ))}
       </div>
+      {data.traffic && <TrafficPanel data={data.traffic} since={since} />}
       <ActivityGraph data={data} />
       <Outcomes data={data.outcomes} />
       <div className="rankings">
@@ -299,8 +303,8 @@ function Report({ data }: { data: AnalyticsData }) {
       <p className="analytics-definition">
         Contributors are distinct accounts that posted. An account counts once
         per interval and once in the period total. Replies include follow-ups by
-        the original author. Counts exclude deleted content. The board does not
-        track passive visits.
+        the original author. Counts exclude deleted content. Website traffic is
+        measured independently of posting accounts.
       </p>
     </>
   );

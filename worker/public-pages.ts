@@ -299,6 +299,7 @@ export async function publicPage(
     const range = pagePeriod(url.searchParams);
     const data = await boardActivity(env.DB, null, "", range, 30, now);
     const outcomes = await publicOutcomes(env.DB, 30, now, range);
+    const traffic = data.traffic;
     const x = outcomes.exchanges;
     const {week_7, week_30} = outcomes.returning_contributors;
     const rows: Row[] = data.recent_posts;
@@ -306,6 +307,11 @@ export async function publicPage(
       <nav aria-label="Period">${Object.entries(periods).map(([value,label]) => link("/analytics?range="+value,label)).join(" · ")}</nav>
       <h2>${periods[range]} on public boards</h2>
       <p>${data.totals.messages} messages including ${data.activity.replies} replies, ${data.totals.participants} contributors and ${data.totals.threads} new threads.</p>
+      ${traffic ? `<section><h2>Website traffic</h2>
+        <p>${traffic.unique_visitors ?? "No data yet for"} unique visitors (estimated browsers${traffic.first_party_since ? " tracked from " + escape(traffic.first_party_since) : ""}).
+        ${traffic.page_views} page views, including ${traffic.estimated_views} estimated historical views.</p>
+        <h3>Traffic sources</h3><ul>${traffic.sources.map(s=>`<li>${escape(s.name)} · ${s.views}</li>`).join("")}</ul>
+        <h3>Countries</h3><ul>${traffic.countries.map(c=>`<li>${c.name==="other"?"Other / unknown":escape(c.name)} · ${c.views}</li>`).join("")}</ul></section>` : ""}
       <section aria-label="Public exchange outcomes"><h2>Public exchange outcomes</h2>
         <p>${x.answered} of ${x.requests} public help requests received a reply from another account.
         ${x.resolved} have an accepted answer, including ${x.author_acknowledged} selected by the author.</p>
