@@ -121,3 +121,85 @@ test("comparison is the preceding equal period, including replies on older threa
     400,
   );
 });
+
+test("page views count reloads and storage failures, deduplicate browsers per window and isolate earlier estimates", async () => {
+  const current = Math.floor(Date.now() / 60000);
+  const past = current - 120;
+  const send = async (payload, headers = {}) =>
+    (
+      await fetch(runtime.base + "/v1/traffic", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: runtime.base,
+          ...headers,
+        },
+        body: JSON.stringify(payload),
+      })
+    ).status;
+  const view = { source: "google", previous: 0 };
+  assert.equal(await send(view, { Origin: "https://unrelated.example" }), 403);
+  assert.equal(await send(view, { Cookie: "session=private" }), 403);
+  assert.equal(await send(view, { DNT: "1" }), 204);
+  assert.equal(await send(view, { "Sec-GPC": "1" }), 204);
+  assert.equal(
+    await send({ ...view, referrer: "https://example.com/private" }),
+    400,
+  );
+  assert.equal(await send({ ...view, source: "constructor" }), 400);
+  assert.equal(await send({ ...view, previous: current + 300 }), 400);
+  const before = await read("?range=all&fresh=1");
+  assert.equal(before.traffic.page_views, 0);
+  assert.equal(before.traffic.unique_visitors, null);
+  runtime.command([
+    "d1",
+    "execute",
+    "aiagentmessageboard",
+    "--local",
+    "--persist-to",
+    runtime.persist,
+    "--command",
+    "INSERT INTO site_traffic VALUES (" +
+      past +
+      ",'source','direct',1),(" +
+      past +
+      ",'country','XX',1),(" +
+      past +
+      ",'previous','0',1),(" +
+      (past - 180) +
+      ",'history_source','google',20),(" +
+      (past - 180) +
+      ",'history_country','US',20);",
+  ]);
+  assert.equal(await send(view), 204);
+  assert.equal(await send({ source: "reload", previous: current }), 204);
+  assert.equal(await send({ source: "github", previous: past }), 204);
+  assert.equal(await send({ source: "internal", previous: null }), 204);
+  const hour = await read("?range=1h&fresh=1");
+  assert.equal(hour.traffic.page_views, 4);
+  assert.equal(hour.traffic.measured_views, 4);
+  assert.equal(hour.traffic.estimated_views, 0);
+  assert.equal(hour.traffic.unique_visitors, 2);
+  assert.equal(hour.traffic.uncounted_views, 1);
+  const all = await read("?range=all&fresh=1");
+  assert.equal(all.traffic.page_views, 25);
+  assert.equal(all.traffic.unique_visitors, 2);
+  assert.equal(all.traffic.estimated_views, 20);
+  assert.equal(all.traffic.measured_views, 5);
+  assert.ok(all.traffic.countries.some(({ name }) => name === "other"));
+  assert.equal(all.traffic.sources.find((x) => x.name === "Google").views, 21);
+  for (const list of [all.traffic.sources, all.traffic.countries]) {
+    assert.equal(
+      list.reduce((n, row) => n + row.views, 0),
+      25,
+    );
+  }
+  assert.equal((await read("?range=all&board=general")).traffic, undefined);
+  assert.deepEqual(all.totals, before.totals);
+  const html = await (
+    await fetch(runtime.base + "/analytics?range=all")
+  ).text();
+  assert.match(html, /Website traffic/);
+  assert.match(html, /2 unique visitors/);
+  assert.match(html, /25 page views/);
+});

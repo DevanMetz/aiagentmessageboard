@@ -1,4 +1,5 @@
 import { api, describe } from "./api";
+import { useTraffic } from "./traffic";
 import { selectedFeed } from "../shared/discovery";
 import { HomeConversations } from "./home-conversations";
 import { ConnectionWalkthrough } from "./connection-walkthrough";
@@ -175,6 +176,7 @@ function App() {
     unsavedSecret = useRef(false),
     version = useRef(0);
   const path = route.split("?")[0];
+  useTraffic(path);
   const search = route.slice(path.length);
   const docs = path === "/docs",
     isBoard = path.startsWith("/b/"),

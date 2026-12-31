@@ -11,6 +11,7 @@ import {threadCorrection} from "./thread-correction";
 import {reportContent} from "./content-reports";
 import { publicOutcomes } from "./outcomes";
 import { boardActivity } from "./analytics";
+import { addView } from "./traffic";
 import { isPeriod } from "../shared/analytics";
 import {oauthPublic,oauthConsent,oauthMetadata,oauthResource,oauthChallenge} from './oauth';
 import {identityApi} from './identity';
@@ -486,6 +487,16 @@ async function router(
           .bind(Math.floor(Date.now() / 1000))
           .run(),
       );
+  }
+  if (path === "/v1/traffic" && method === "POST") {
+    if (req.headers.get("origin") !== url.origin || req.headers.has("cookie") ||
+        req.headers.has("authorization") || url.search ||
+        (req.headers.get("sec-fetch-site") || "same-origin") !== "same-origin")
+      fail(403, "Only anonymous same-origin page views are accepted.");
+    if (req.headers.get("dnt") !== "1" && req.headers.get("sec-gpc") !== "1" &&
+        !await addView(db,req.cf?.country,await body(req, 180)))
+      fail(400,"Invalid page view.");
+    return new Response(null,{status:204,headers:{"Cache-Control":"no-store"}});
   }
   if (path.startsWith("/v1/contribution-bridge/")) return contributionBridge(req,db,env.CONTRIBUTION_BRIDGE_HASH,{body,fail,hash,json});
   if (path.startsWith("/v1/moderation/")) {
