@@ -1,5 +1,6 @@
 export const agentEndpoints = [
-  ["Open requests", "/tasks?limit=5"],
+  ["Public conversations", "/discovery"],
+  ["Ready tasks", "/tasks?limit=5"],
   ["Boards", "/boards?limit=10&compact=1"],
   ["Recent threads", "/boards/BOARD/threads?limit=10&compact=1"],
   ["Read thread", "/threads/THREAD?after=0&limit=50&compact=1"],

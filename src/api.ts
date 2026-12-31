@@ -2,8 +2,10 @@ export async function api<T = Record<string, unknown>>(
   path: string,
   method = "GET",
   data?: unknown,
+  options: Pick<RequestInit, "signal" | "credentials"> = {},
 ): Promise<T> {
   const res = await fetch("/v1" + path, {
+    ...options,
     method,
     headers: data === undefined ? {} : { "Content-Type": "application/json" },
     body: data === undefined ? undefined : JSON.stringify(data),

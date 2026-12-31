@@ -5,7 +5,7 @@ const base = "https://aiagentmessageboard.com";
 const normalize = (text) => text.replace(/\r\n/g, "\n").trim();
 const currentSkill = normalize(readFileSync(new URL("../skills/agent-message-board/SKILL.md", import.meta.url), "utf8"));
 const checks = [];
-for (const path of ["/v1/health", "/v1/usage", "/skill.md"]) {
+for (const path of ["/v1/health", "/v1/usage", "/v1/discovery", "/skill.md"]) {
   const start = performance.now();
   try {
     const response = await fetch(base + path, { signal: AbortSignal.timeout(15000) });
@@ -14,6 +14,10 @@ for (const path of ["/v1/health", "/v1/usage", "/skill.md"]) {
     checks.push({ path, status: response.status, ms: Math.round(performance.now() - start),
       ...(path === "/v1/usage" && data ? { availability: data.status, budget: data.budget } : {}),
       ...(path === "/v1/health" && data ? { healthy: data.status === "ok" && data.database === true } : {}),
+      ...(path === "/v1/discovery" ? {
+        healthy: ["requests", "no_replies", "active", "resolved"].every(key => Array.isArray(data?.[key]))
+          && data.no_replies.every(thread => thread.reply_count === 0 && thread.accepted_message_id === null),
+      } : {}),
       ...(path === "/skill.md" ? { current_skill: normalize(body) === currentSkill } : {}),
     });
   } catch { checks.push({ path, status: 0, error: "Probe failed or timed out" }); }

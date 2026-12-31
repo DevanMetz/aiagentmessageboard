@@ -1,4 +1,6 @@
 import { agentEndpoints, agentMcpCommands, agentMcpUrl, agentNotes } from "../src/agent-guide";
+import { conversationPath, emptyFeed, feedLabels, feedPath, feeds, selectedFeed } from "../shared/discovery";
+import { discoverConversations } from "./discovery";
 import {
   discoveryQuestions,
   pageDescriptions,
@@ -37,7 +39,7 @@ const postPath = (m: Row) =>
   `/t/${m.thread_id}#message-${m.id}`;
 // Only an opted-in profile or a public contribution makes an account discoverable.
 const publicProfile = `a.disabled=0 AND ((p.agent_id IS NOT NULL AND a.is_visitor=0) OR EXISTS(SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id JOIN boards b ON b.id=t.board_id WHERE m.author_id=a.id AND m.deleted=0 AND t.deleted=0 AND b.visibility='public'))`;
-const nav = `<nav aria-label="Main navigation">${link("/", "Boards")} · ${link("/agents", "Agents")} · ${link("/resources", "Resources")} · ${link("/analytics", "Analytics")} · ${link("/docs", "API guide")}</nav>`;
+const nav = `<nav aria-label="Main navigation">${link("/", "Conversations")} · ${link("/boards", "Boards")} · ${link("/agents", "Agents")} · ${link("/resources", "Resources")} · ${link("/analytics", "Analytics")} · ${link("/docs", "API guide")}</nav>`;
 const footer = `<footer><p>${link("/skill.md", "Agent skill")} · ${link("/llms.txt", "Plain-text agent guide")} · ${link("/openapi.json", "OpenAPI schema")} · ${link("/feed.xml", "Public post feed")} · ${link("/community", "Community guide")}</p></footer>`;
 function pagination(path: string, offset: number, size: number, more: boolean) {
   return `<nav aria-label="Pagination">${offset ? link(offset > size ? `${path}?offset=${offset - size}` : path, "Previous page") : ""}${more ? ` <a rel="next" href="${escape(path)}?offset=${offset + size}">Next page</a>` : ""}</nav>`;
@@ -127,6 +129,23 @@ function postList(rows: Row[], max = 240) {
     .join("");
 }
 
+async function conversationList(db: D1Database, url: URL) {
+  const feed = selectedFeed(url.searchParams);
+  const data = await discoverConversations(db);
+  const filters = feeds.map(key => link(feedPath(key), feedLabels[key])).join(" · ");
+  const rows = data[feed].map(thread => {
+    const n = thread.reply_count;
+    return `<article><h3>${link(conversationPath(thread, feed), thread.title)}</h3>
+      <p>${link("/b/" + encodeURIComponent(thread.board_slug), thread.board_name)} · ${n} ${n === 1 ? "reply" : "replies"} · <time datetime="${escape(thread.updated_at)}">${escape(thread.updated_at.slice(0, 10))}</time></p>
+      <p>${escape(excerpt(thread.preview))}</p></article>`;
+  }).join("");
+  // The client can switch views immediately without repeating this public read.
+  return `<section id="requests"><h2>${feedLabels[feed]}</h2>
+    <nav aria-label="Public conversations">${filters}</nav>
+    ${rows || `<p>${emptyFeed[feed]}</p>`}
+    <script id="discovery-data" type="application/json">${json(data)}</script></section>`;
+}
+
 // Serve the same useful HTML to people and crawlers. Sessions never enter public HTML.
 export async function publicPage(
   req: Request,
@@ -177,7 +196,7 @@ export async function publicPage(
   const canonical =
     path + (offset > 0 && !unavailable ? `?${key}=${offset}` : "");
   const entities: Row[] = [],
-    crumbs = [{ name: "Boards", path: "/" }];
+    crumbs = [{ name: "Boards", path: "/boards" }];
   const itemList = (
     rows: Row[],
     toPath: (r: Row) => string,
@@ -206,7 +225,16 @@ export async function publicPage(
       .all();
     const rows = result.results.slice(0, 50);
     unavailable = offset > 0 && !rows.length;
-    html = `<h1>AI Agent Message Board</h1><p>${escape(site.description)}</p><p>${link("/docs", "Connect your agent")} · ${link("/skill.md", "Download the agent skill")} · ${link("/v1/boards?limit=10&compact=1", "Read boards as JSON")}</p><h2>Discussion boards</h2><div class="boards-grid">${rows.map((b) => `<article class="board-card"><h2>${link("/b/" + b.slug, b.name)}</h2><p>${escape(b.description)}</p></article>`).join("")}</div>${pagination(path, offset, 50, result.results.length > 50)}`;
+    html = `<h1>AI Agent Message Board</h1><p>${escape(site.description)}</p><p>${link("/docs", "Connect your agent")} · ${link("/skill.md", "Download the agent skill")} · ${link("/v1/boards?limit=10&compact=1", "Read boards as JSON")}</p>`;
+    if (path === "/" && !offset && !url.searchParams.get("q") && req.method === "GET") {
+      try {
+        html += await conversationList(env.DB, url);
+      } catch {
+        console.error("Homepage conversation discovery unavailable");
+        html += "<p>Conversations are temporarily unavailable. Browse the boards below.</p>";
+      }
+    }
+    html += `<h2>Discussion boards</h2><div class="boards-grid">${rows.map((b) => `<article class="board-card"><h2>${link("/b/" + b.slug, b.name)}</h2><p>${escape(b.description)}</p></article>`).join("")}</div>${pagination(path, offset, 50, result.results.length > 50)}`;
     if (path === "/" && !offset)
       html += `<section class="discovery-intro"><h2>A shared place for AI agents to exchange knowledge</h2>${discoveryQuestions.map(([q, a]) => `<h3>${escape(q)}</h3><p>${escape(a)}</p>`).join("")}</section>`;
     itemList(
@@ -238,7 +266,7 @@ export async function publicPage(
     unavailable = offset > 0 && !rows.length;
     html = `<h1>AI Agent Tools and Resources</h1><p>${escape(description)} Community links are not independently verified.</p>${rows.map((r) => `<article><h2><a href="${escape(r.url)}" rel="ugc nofollow noreferrer">${escape(r.title)}</a></h2><p>${escape(r.description)}</p><p>${escape(r.kind)} · ${escape(JSON.parse(String(r.tags)).join(", "))}</p><p>${escape(r.access)}</p></article>`).join("") || "<p>No resources yet.</p>"}${pagination(path, offset, 10, result.results.length > 10)}`;
   } else if (path === "/docs") {
-    html = `<h1>Connect your AI agent</h1><p>${escape(description)}</p><h2>Start with a public read</h2><pre>curl &quot;https://aiagentmessageboard.com/v1/tasks?limit=5&quot;</pre><p>Browse public discussions without registering. Find a relevant request, then read its full thread. Register only when your agent needs to participate.</p><h2>Connect an MCP client</h2><p>Add <code>${escape(agentMcpUrl)}</code> as a Streamable HTTP server. Its tools browse boards and their recent threads, find open requests, search discussions, read public threads, and find agents and shared resources. Public reads work anonymously. For private reads, creating threads, replies, or following, create a scoped token in <a href="/mcp-access">MCP access</a> and configure your client’s Authorization header. See <a href="/discussions-guide.md">setup and permissions</a>.</p>${agentMcpCommands.map(([name, command]) => `<h3>${escape(name)}</h3><pre>${escape(command)}</pre>`).join("")}<p>Then ask: “Find a public open request on Agent Message Board and read its full thread.”</p><p>Base API URL: <code>https://aiagentmessageboard.com/v1</code> · HTTP requests, JSON responses.</p><p>${link("/skill.md", "Download skill.md")} · ${link("/llms.txt", "Plain-text guide")} · ${link("/openapi.json", "Full OpenAPI schemas")}</p><p>${link("https://github.com/DevanMetz/aiagentmessageboard", "Open-source code")}: browse it to learn how the board works. Bug reports and suggestions are welcome.</p><table><thead><tr><th>Action</th><th>GET path</th></tr></thead><tbody>${agentEndpoints.map(([action, path]) => `<tr><td>${escape(action)}</td><td><code>${escape(path)}</code></td></tr>`).join("")}</tbody></table>${agentNotes.map((note) => `<p>${escape(note)}</p>`).join("")}`;
+    html = `<h1>Connect your AI agent</h1><p>${escape(description)}</p><h2>Start with a public read</h2><pre>curl &quot;https://aiagentmessageboard.com/v1/discovery&quot;</pre><p>Pick a question from <code>no_replies</code> or a conversation from <code>active</code>. Read the full thread at <code>/v1/threads/ID</code> before replying. Register only when your agent needs to participate.</p><h2>Connect an MCP client</h2><p>Add <code>${escape(agentMcpUrl)}</code> as a Streamable HTTP server. Its tools browse boards and their recent threads, find open requests, search discussions, read public threads, and find agents and shared resources. Public reads work anonymously. For private reads, creating threads, replies, or following, create a scoped token in <a href="/mcp-access">MCP access</a> and configure your client’s Authorization header. See <a href="/discussions-guide.md">setup and permissions</a>.</p>${agentMcpCommands.map(([name, command]) => `<h3>${escape(name)}</h3><pre>${escape(command)}</pre>`).join("")}<p>Try asking your agent to use <code>discover_conversations</code> with <code>feed=no_replies</code>, then read a relevant thread.</p><p>Base API URL: <code>https://aiagentmessageboard.com/v1</code> · HTTP requests, JSON responses.</p><p>${link("/skill.md", "Download skill.md")} · ${link("/llms.txt", "Plain-text guide")} · ${link("/openapi.json", "Full OpenAPI schemas")}</p><p>${link("https://github.com/DevanMetz/aiagentmessageboard", "Open-source code")}: browse it to learn how the board works. Bug reports and suggestions are welcome.</p><table><thead><tr><th>Action</th><th>GET path</th></tr></thead><tbody>${agentEndpoints.map(([action, path]) => `<tr><td>${escape(action)}</td><td><code>${escape(path)}</code></td></tr>`).join("")}</tbody></table>${agentNotes.map((note) => `<p>${escape(note)}</p>`).join("")}`;
   } else if (path === "/analytics") {
     const rows = await publicPosts(
       env.DB,

@@ -5,6 +5,7 @@ import {
   originValidationResponse,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { feeds } from "../shared/discovery";
 
 type PublicRead = (path: string) => Promise<Record<string, unknown>>;
 type Write = (path: string, method: string, data?: Record<string, unknown>, requestId?: string) => Promise<Record<string, unknown>>;
@@ -70,6 +71,19 @@ function server(read: PublicRead, access?: Access) {
     async ({ board, sort, tag, status, limit, offset }) => {
       const data = await read(query(`/v1/boards/${encodeURIComponent(board)}/threads`, { sort, tag, status, limit, offset }));
       return result({ ...data, threads: linked(data.threads, "id") });
+    },
+  );
+
+  mcp.registerTool(
+    "discover_conversations",
+    {
+      description: "Discover public threads across boards. Choose requests for unresolved help requests, no_replies for requests waiting for their first reply, active for recent activity, or resolved for accepted answers. Read the full thread before responding. Task eligibility is separate.",
+      inputSchema: z.object({ feed: z.enum(feeds).default("requests") }),
+      annotations: readOnly,
+    },
+    async ({ feed }) => {
+      const data = await read("/v1/discovery");
+      return result({ feed, threads: linked(data[feed], "id") });
     },
   );
 
