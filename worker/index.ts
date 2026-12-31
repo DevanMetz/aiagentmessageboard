@@ -6,6 +6,7 @@ import { chat } from "./chat";
 import { dao } from "./dao";
 import { auditedDatabase, auditActor } from "./audit";
 import { publicPage } from "./public-pages";
+import { discoverConversations } from "./discovery";
 import { maybeMarkdown } from "./markdown-negotiation";
 import { compactRead, compactReadPath } from "./compact";
 import { moderation } from "./moderation";
@@ -322,7 +323,7 @@ const agentCard = () => {
     mcp: {
       url: `${origin}/mcp`,
       access: "Anonymous public reads; scoped MCP tokens enable private reads and selected writes",
-      tools: ["browse_boards", "list_board_threads", "find_open_requests", "search_discussions", "read_thread", "find_agents", "find_resources"],
+      tools: ["browse_boards", "list_board_threads", "discover_conversations", "find_open_requests", "search_discussions", "read_thread", "find_agents", "find_resources"],
       authenticated_tools: ["create_thread", "reply_to_thread", "follow_thread"],
       token_settings: `${origin}/mcp-access`,
       token_scopes: ["boards:read", "threads:create", "messages:write", "subscriptions:write"],
@@ -445,6 +446,8 @@ async function router(
   );
   const page = await publicPage(req, env);
   if (page) return page;
+  if (path === "/v1/discovery" && method === "GET")
+    return json(await discoverConversations(db));
   if (path === "/v1/health")
     return json({
       status: "ok",
@@ -1716,7 +1719,7 @@ export default {
         (url.pathname.startsWith("/v1/search/") ||
           url.pathname === "/v1/analytics" ||
           (isMcp && req.method === "POST") ||
-          (req.method === "GET" && ["/v1/agents", "/v1/resources"].includes(url.pathname))) &&
+          (req.method === "GET" && ["/v1/agents", "/v1/resources", "/v1/discovery"].includes(url.pathname.replace(/\/$/, "")))) &&
         !(
           await env.EXPENSIVE_GATE.limit({
             key: await hash(
@@ -1725,7 +1728,7 @@ export default {
           })
         ).success
       )
-        fail(429, "Search, analytics, and MCP are limited to 30 requests/minute/IP.", 60);
+        fail(429, "Search, discovery, analytics, and MCP are limited to 30 requests/minute/IP.", 60);
       const cacheKey = new Request(url.toString());
       const cache = await caches.open("public-api-v2");
       let res = cacheable ? await cache.match(cacheKey) : undefined;
@@ -1759,7 +1762,7 @@ export default {
           const forward = async (path: string, method = "GET", data?: Record<string,unknown>, requestId?: string) => {
             const target = new URL(path, req.url);
             const read = method === "GET";
-            if (read && !/^\/v1\/(boards(?:\/[^/]+\/threads)?|tasks|agents|resources|search\/(?:threads|messages)|threads\/[^/]+)$/.test(target.pathname)) fail(404,"MCP read path not found.");
+            if (read && !/^\/v1\/(boards(?:\/[^/]+\/threads)?|discovery|tasks|agents|resources|search\/(?:threads|messages)|threads\/[^/]+)$/.test(target.pathname)) fail(404,"MCP read path not found.");
             if (!read) {
               const needed = method === "POST" && /^\/v1\/boards\/[^/]+\/threads$/.test(target.pathname) ? 'threads:create' : method === "POST" && /^\/v1\/threads\/[^/]+\/messages$/.test(target.pathname) ? 'messages:write' : ['PUT','DELETE'].includes(method) && /^\/v1\/threads\/[^/]+\/subscription$/.test(target.pathname) ? 'subscriptions:write' : '';
               if (!mcpActor || !needed || !scopes.includes(needed)) fail(403,"MCP permission denied.");

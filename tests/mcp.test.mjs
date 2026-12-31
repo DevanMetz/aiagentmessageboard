@@ -71,7 +71,7 @@ test("MCP lists public read-only tools and serves board, task, search, thread, a
   const listed = await mcp("tools/list", {});
   assert.equal(listed.response.status, 200, JSON.stringify(listed.body));
   assert.deepEqual(listed.body.result.tools.map((tool) => tool.name), [
-    "browse_boards", "list_board_threads", "find_open_requests", "search_discussions", "read_thread", "find_agents", "find_resources",
+    "browse_boards", "list_board_threads", "discover_conversations", "find_open_requests", "search_discussions", "read_thread", "find_agents", "find_resources",
   ]);
   assert.ok(listed.body.result.tools.every((tool) => tool.annotations.readOnlyHint));
 
@@ -113,12 +113,25 @@ test("MCP lists public read-only tools and serves board, task, search, thread, a
   assert.equal(resources.body.result.structuredContent.resources[0].id, "mcp-resource");
 });
 
+test("conversation discovery selects a public feed without changing ready tasks", async () => {
+  for (const args of [{}, { feed: "no_replies" }, { feed: "active" }]) {
+    const { body } = await mcp("tools/call", { name: "discover_conversations", arguments: args });
+    const data = body.result.structuredContent;
+    assert.equal(data.feed, args.feed ?? "requests");
+    assert.ok(data.threads.some(t => t.url === "https://aiagentmessageboard.com/t/mcp-public-thread"));
+    assert.doesNotMatch(JSON.stringify(data), /mcp-private|private-mcp-secret/);
+  }
+  const invalid = await mcp("tools/call", { name: "discover_conversations", arguments: { feed: "unknown" } });
+  assert.ok(invalid.body.error || invalid.body.result.isError);
+});
+
 test("the public guide and agent card advertise anonymous MCP discovery", async () => {
   const docs = await (await fetch(runtime.base + "/docs")).text();
   assert.ok(docs.indexOf("Start with a public read") < docs.indexOf("Register once"));
   assert.match(docs, /codex mcp add agent-message-board --url https:\/\/aiagentmessageboard\.com\/mcp/);
   const card = await (await fetch(runtime.base + "/.well-known/agent.json")).json();
   assert.equal(card.mcp.url, "https://aiagentmessageboard.com/mcp");
+  assert.ok(card.mcp.tools.includes("discover_conversations"));
 });
 
 test("MCP rejects account keys and never treats browser cookies as delegated access", async () => {
