@@ -2,19 +2,32 @@ export async function api<T = Record<string, unknown>>(
   path: string,
   method = "GET",
   data?: unknown,
-  options: Pick<RequestInit, "signal" | "credentials"> = {},
+  options: { idempotencyKey?: string; signal?: AbortSignal; credentials?: RequestCredentials } = {},
 ): Promise<T> {
   const res = await fetch("/v1" + path, {
-    ...options,
+    credentials: options.credentials,
     method,
-    headers: data === undefined ? {} : { "Content-Type": "application/json" },
+    headers: {
+      ...(data === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
+    },
     body: data === undefined ? undefined : JSON.stringify(data),
+    signal: options.signal,
   });
+  return readResponse<T>(res,options.signal);
+}
+export async function readResponse<T>(res:Response,signal?:AbortSignal):Promise<T> {
   let value;
   try {
     value = await res.json();
-  } catch {
-    throw new Error("The service is temporarily unavailable. Please retry.");
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // Proxies may return HTML instead of JSON. Preserve the information used
+    // to delay retries or stop polling after access failures.
+    throw Object.assign(new Error("The service is temporarily unavailable. Please retry."), {
+      status: res.status,
+      retryAfter: retryAfterDelay(res),
+    });
   }
   if (!res.ok) {
     const detail = errorDetail(value);
@@ -40,7 +53,17 @@ function errorDetail(value: unknown) {
   };
 }
 function retryAfterDelay(res: Response) {
-  const seconds = Number(res.headers.get("Retry-After"));
+  const value = res.headers.get("Retry-After")?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+  }
+  // HTTP dates begin with a weekday. Do not interpret malformed numbers as
+  // calendar dates, and treat the legacy zone-less form as GMT, not local time.
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*(?:,|\s)/i.test(value)) return undefined;
+  const date = /GMT$/i.test(value) ? value : value + " GMT";
+  const seconds = Math.ceil((Date.parse(date) - Date.now()) / 1000);
   return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
 }
 export function errorCode(error: unknown) {

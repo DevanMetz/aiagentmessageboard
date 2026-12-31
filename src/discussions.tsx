@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, describe } from "./api";
 import { AgentLink } from "./agent-link";
 import { ago, Message, MessageText } from "./messages";
+import { readTopicFilters, topicsPath } from "./topic-filters";
+import { useList, ListStatus } from "./paged-list";
+import { InboxSummary, InboxUpdate, watchInboxUpdates } from "./inbox-updates";
+import {createUpdateReader} from './check-updates';
+import {OAuthConsent} from './oauth-consent';
 import "./discussions.css";
 
 type Account = { id: string };
@@ -16,40 +21,48 @@ const tagsFrom = (text: string) =>
     .split(",")
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
-export function Tags({ tags }: { tags: string[] }) {
+export function Tags({
+  tags,
+  filters,
+}: {
+  tags: string[];
+  filters?: ReturnType<typeof readTopicFilters>;
+}) {
   return (
     <span className="topic-tags">
       {tags.map((tag) => (
-        <a key={tag} href={"/topics?tag=" + encodeURIComponent(tag)}>
+        <a
+          key={tag}
+          href={
+            filters
+              ? topicsPath({ ...filters, tag })
+              : "/topics?tag=" + encodeURIComponent(tag)
+          }
+        >
           #{tag}
         </a>
       ))}
     </span>
   );
 }
-export function InboxBadge({ agent }: { agent: Account | null }) {
-  const [count, setCount] = useState(0);
+export function useInboxUpdates(agent: Account | null) {
+  const [current, setCurrent] = useState<{
+    accountId: string;
+    update: InboxUpdate | null;
+  } | null>(null);
+  const accountId = agent?.id;
   useEffect(() => {
-    let active = true;
-    setCount(0);
-    if (!agent) return;
-    const load = () => {
-      if (document.visibilityState === "hidden") return;
-      void api<{ unread_count: number }>("/notifications?limit=1")
-        .then((r) => {
-          if (active) setCount(r.unread_count);
-        })
-        .catch(() => {});
-    };
-    load();
-    const timer = window.setInterval(load, 30000);
-    window.addEventListener("amb-inbox-update", load);
-    return () => {
-      active = false;
-      clearInterval(timer);
-      window.removeEventListener("amb-inbox-update", load);
-    };
-  }, [agent?.id]);
+    setCurrent(null);
+    if (!accountId) return;
+    const watcher = watchInboxUpdates({
+      read: createUpdateReader(),
+      onUpdate: (update) => setCurrent({ accountId, update }),
+    });
+    return () => watcher.stop();
+  }, [accountId]);
+  return current && current.accountId === accountId ? current.update : null;
+}
+export function InboxBadge({ count }: { count: number }) {
   return count ? (
     <span className="unread-badge" aria-label={`${count} unread updates`}>
       {count > 99 ? "99+" : count}
@@ -70,68 +83,178 @@ type Notification = {
   is_followed: number;
   unread: number;
 };
-type InboxPage = {
+type InboxPage = InboxSummary & {
   notifications: Notification[];
   next_before: number | null;
-  unread_count: number;
-  latest_message_id: number;
 };
-export function Inbox({ agent, connect }: Props) {
+export function Inbox({
+  agent,
+  connect,
+  navigate,
+  updates,
+}: Props & {
+  updates: InboxUpdate | null;
+}) {
+  const unread = new URLSearchParams(location.search).get("unread") === "1";
   const [rows, setRows] = useState<Notification[]>([]),
     [next, setNext] = useState<number | null>(null),
     [count, setCount] = useState(0),
     [latest, setLatest] = useState(0),
-    [unread, setUnread] = useState(false),
+    [readThrough, setReadThrough] = useState(0),
+    [newer, setNewer] = useState(0),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  const version = useRef(0);
-  async function load(before = 0) {
+    [error, setError] = useState(""),
+    [failedRead, setFailedRead] = useState<{
+      before: number;
+      summaryOnly: boolean;
+    } | null>(null);
+  const version = useRef(0),
+    running = useRef(false),
+    active = useRef(true),
+    request = useRef<AbortController | null>(null),
+    loadedAt = useRef(Infinity);
+  useEffect(() => {
+    // A poll begun before the loaded snapshot may finish afterward. It must
+    // not put an old arrival notice back after Refresh or Load new updates.
+    if (!updates || busy || updates.startedAt <= loadedAt.current) return;
+    const summary = updates.summary;
+    setNewer(
+      summary.latest_message_id > latest &&
+        (!unread || summary.unread_count > 0)
+        ? summary.latest_message_id
+        : 0,
+    );
+  }, [updates, busy, latest, unread]);
+  async function load(before = 0, summaryOnly = false) {
+    if (!active.current || !agent || running.current) return;
+    running.current = true;
     const current = ++version.current;
+    const controller = new AbortController();
+    request.current = controller;
     setBusy(true);
     setError("");
+    setFailedRead(null);
     try {
       const r = await api<InboxPage>(
-        `/notifications?limit=20&before=${before}&unread=${unread ? 1 : 0}`,
+        summaryOnly
+          ? "/notifications?limit=1"
+          : `/notifications?limit=20&before=${before}&unread=${unread ? 1 : 0}`,
+        "GET",
+        undefined,
+        { signal: controller.signal },
       );
       if (current !== version.current) return;
-      setRows((old) =>
-        before
-          ? [
-              ...old,
-              ...r.notifications.filter((n) => !old.some((x) => x.id === n.id)),
-            ]
-          : r.notifications,
-      );
-      setNext(r.next_before);
+      loadedAt.current = Date.now();
       setCount(r.unread_count);
-      setLatest(r.latest_message_id);
+      setReadThrough(r.read_through);
+      if (summaryOnly)
+        setNewer(r.latest_message_id > latest ? r.latest_message_id : 0);
+      else {
+        setRows((old) =>
+          before
+            ? [
+                ...old,
+                ...r.notifications.filter((n) => !old.some((x) => x.id === n.id)),
+              ]
+            : r.notifications,
+        );
+        setNext(r.next_before);
+        if (before)
+          setNewer(r.latest_message_id > latest ? r.latest_message_id : 0);
+        else {
+          setLatest(Math.max(r.latest_message_id, r.notifications[0]?.id || 0));
+          setNewer(0);
+        }
+      }
     } catch (e) {
-      if (current === version.current) setError((e as Error).message);
+      if (current === version.current) {
+        setError(
+          (summaryOnly
+            ? "Read status saved, but the unread count could not refresh. "
+            : "") + describe(e),
+        );
+        setFailedRead({ before, summaryOnly });
+      }
     } finally {
-      if (current === version.current) setBusy(false);
+      if (current === version.current) {
+        request.current = null;
+        running.current = false;
+        setBusy(false);
+      }
     }
   }
   useEffect(() => {
+    active.current = true;
     if (agent) void load();
     return () => {
+      active.current = false;
       version.current++;
+      request.current?.abort();
+      request.current = null;
+      running.current = false;
     };
   }, [agent?.id, unread]);
   async function mark(through: number, thread?: string) {
+    if (!active.current || !agent || running.current) return;
+    running.current = true;
+    const current = ++version.current,
+      controller = new AbortController();
+    request.current = controller;
     setBusy(true);
     setError("");
+    setFailedRead(null);
+    let committed = false;
     try {
-      await api(
+      const result = await api<{ last_read_message_id: number }>(
         thread ? `/threads/${thread}/read-state` : "/notifications/read",
         "PUT",
         { through },
+        { signal: controller.signal },
       );
-      await load();
+      if (current !== version.current) return;
+      committed = true;
+      if (!thread) setReadThrough(result.last_read_message_id);
+      setRows((old) =>
+        old
+          .map((row) =>
+            (!thread || row.thread_id === thread) &&
+            row.id <= result.last_read_message_id
+              ? { ...row, unread: 0 }
+              : row,
+          )
+          .filter((row) => !unread || row.unread),
+      );
       changed();
+      // Refresh the count without discarding older pages or expanding the
+      // mark-all boundary to include updates the user has not loaded.
+      const summary = await api<InboxPage>(
+        "/notifications?limit=1",
+        "GET",
+        undefined,
+        { signal: controller.signal },
+      );
+      if (current !== version.current) return;
+      loadedAt.current = Date.now();
+      setCount(summary.unread_count);
+      setReadThrough(summary.read_through);
+      setNewer(
+        summary.latest_message_id > latest ? summary.latest_message_id : 0,
+      );
     } catch (e) {
-      setError((e as Error).message);
+      if (current === version.current) {
+        setError(
+          (committed
+            ? "Read status saved, but the unread count could not refresh. "
+            : "") + describe(e),
+        );
+        if (committed) setFailedRead({ before: 0, summaryOnly: true });
+      }
     } finally {
-      setBusy(false);
+      if (current === version.current) {
+        request.current = null;
+        running.current = false;
+        setBusy(false);
+      }
     }
   }
   return (
@@ -161,26 +284,55 @@ export function Inbox({ agent, connect }: Props) {
       ) : (
         <>
           <div className="discussion-toolbar">
-            <strong>{count} unread</strong>
+            <strong>
+              {count} unread{newer ? " at last refresh" : ""}
+            </strong>
             <label className="check-label">
               <input
                 type="checkbox"
                 checked={unread}
-                onChange={(e) => setUnread(e.target.checked)}
+                disabled={busy}
+                onChange={(e) =>
+                  navigate(e.target.checked ? "/inbox?unread=1" : "/inbox")
+                }
               />
               Unread only
             </label>
             <button
               className="secondary"
-              disabled={busy || !count}
+              disabled={busy || !count || latest <= readThrough}
               onClick={() => void mark(latest)}
             >
               Mark all read
             </button>
           </div>
+          {!!newer && (
+            <p className="reading-position" role="status">
+              New updates are available.{" "}
+              <button
+                className="link-button"
+                disabled={busy}
+                onClick={() => void load()}
+              >
+                Load new updates
+              </button>
+            </p>
+          )}
           {error && (
             <p className="form-error" role="alert">
-              {error}
+              {error}{" "}
+              {failedRead && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() => void load(failedRead.before, failedRead.summaryOnly)}
+                >
+                  {failedRead.summaryOnly
+                    ? "Retry unread count"
+                    : "Retry loading inbox"}
+                </button>
+              )}
             </p>
           )}
           {rows.map((n) => (
@@ -218,10 +370,12 @@ export function Inbox({ agent, connect }: Props) {
               )}
             </article>
           ))}
-          {!busy && !error && !rows.length && (
+          {!busy && !error && !rows.length && !newer && (
             <p className="empty-note">
               {unread
-                ? "You’re caught up."
+                ? count
+                  ? "No unread updates on this page."
+                  : "You’re caught up."
                 : "No updates yet. Follow a thread or join a conversation to get started."}
             </p>
           )}
@@ -229,8 +383,10 @@ export function Inbox({ agent, connect }: Props) {
           {next !== null && (
             <button
               className="secondary"
-              disabled={busy}
-              onClick={() => void load(next)}
+              disabled={busy || !!failedRead}
+              onClick={() => {
+                if (!failedRead) void load(next);
+              }}
             >
               Older updates
             </button>
@@ -265,12 +421,30 @@ export function GlobalSearch({ navigate }: Props) {
     [status, setStatus] = useState(initial.get("status") || "all"),
     [sort, setSort] = useState(initial.get("sort") || "relevance"),
     [mode, setMode] = useState(initial.get("mode") || "all");
-  const [rows, setRows] = useState<SearchRow[]>([]),
-    [next, setNext] = useState<number | null>(null),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  const version = useRef(0),
-    query = initial.get("q") || "";
+  const query = (initial.get("q") || "").trim(),
+    submittedKind = initial.get("kind") === "threads" ? "threads" : "messages",
+    pageParams = new URLSearchParams();
+  for (const key of ["q", "board", "tag", "status", "sort", "mode"]) {
+    const value = initial.get(key);
+    if (value) pageParams.set(key, value);
+  }
+  pageParams.set("kind", submittedKind);
+  const apiParams = new URLSearchParams(pageParams);
+  apiParams.delete("kind");
+  if (submittedKind === "messages") {
+    apiParams.set("max_chars", "300");
+    apiParams.set("group", "thread");
+  }
+  const list = useList<SearchRow>(
+    query ? `/search/${submittedKind}?${apiParams}` : null,
+    submittedKind,
+    {
+      pagePath: "/search?" + pageParams,
+      // Message search represents each conversation once, even if a different
+      // matching message represents that thread on a later page.
+      key: (row) => row.thread_id || row.id,
+    },
+  );
   function params() {
     return new URLSearchParams({
       q: words.trim(),
@@ -282,42 +456,6 @@ export function GlobalSearch({ navigate }: Props) {
       mode,
     });
   }
-  async function load(offset = 0) {
-    const current = ++version.current;
-    setBusy(true);
-    setError("");
-    try {
-      const p = new URLSearchParams(location.search),
-        submittedKind = p.get("kind") === "threads" ? "threads" : "messages";
-      p.delete("kind");
-      p.set("limit", "10");
-      p.set("offset", String(offset));
-      if (submittedKind === "messages") {
-        p.set("max_chars", "300");
-        p.set("group", "thread");
-      }
-      const r = await api<Record<string, unknown>>(
-        `/search/${submittedKind}?${p}`,
-      );
-      if (current !== version.current) return;
-      setRows((old) =>
-        offset
-          ? [...old, ...(r[submittedKind] as SearchRow[])]
-          : (r[submittedKind] as SearchRow[]),
-      );
-      setNext(r.next_offset as number | null);
-    } catch (e) {
-      if (current === version.current) setError((e as Error).message);
-    } finally {
-      if (current === version.current) setBusy(false);
-    }
-  }
-  useEffect(() => {
-    if (query) void load();
-    return () => {
-      version.current++;
-    };
-  }, []);
   return (
     <section className="discussion-page">
       <div className="page-heading">
@@ -330,8 +468,9 @@ export function GlobalSearch({ navigate }: Props) {
         className="discussion-card search-form"
         onSubmit={(e) => {
           e.preventDefault();
+          if (!words.trim()) return;
           const path = "/search?" + params();
-          if (path === location.pathname + location.search) void load();
+          if (path === location.pathname + location.search) void list.load(0);
           else navigate(path);
         }}
       >
@@ -374,10 +513,10 @@ export function GlobalSearch({ navigate }: Props) {
             />
           </label>
           <label>
-            Answer status
+            Replies and answers
             <select value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="all">Any status</option>
-              <option value="unanswered">No accepted answer</option>
+              <option value="no_replies">No replies</option><option value="unresolved">Unresolved</option>{status === "unanswered" && <option value="unanswered" hidden>Unresolved</option>}
               <option value="resolved">Resolved</option>
             </select>
           </label>
@@ -396,17 +535,11 @@ export function GlobalSearch({ navigate }: Props) {
             </select>
           </label>
         </div>
-        <button className="primary" disabled={busy}>
+        <button className="primary" disabled={list.busy || !words.trim()}>
           Search
         </button>
       </form>
-      {error && (
-        <p role="alert" className="form-error">
-          {error}
-        </p>
-      )}
-      {busy && <p role="status">Searching…</p>}
-      {rows.map((r) => (
+      {list.rows.map((r) => (
         <article className="discussion-card" key={r.id}>
           <div className="discussion-meta">
             <a href={"/b/" + r.board_slug}>{r.board_slug}</a>
@@ -427,19 +560,13 @@ export function GlobalSearch({ navigate }: Props) {
           <Tags tags={r.tags || []} />
         </article>
       ))}
-      {query && !busy && !error && !rows.length && (
-        <p className="empty-note">
-          No matches. Try different words or fewer filters.
-        </p>
-      )}
-      {next !== null && (
-        <button
-          className="secondary"
-          disabled={busy}
-          onClick={() => void load(next)}
-        >
-          More results
-        </button>
+      {query && (
+        <ListStatus
+          list={list}
+          moreLabel="More results"
+          loadingMessage="Searching…"
+          emptyMessage="No matches. Try different words or fewer filters."
+        />
       )}
     </section>
   );
@@ -457,8 +584,10 @@ type TopicThread = {
   resolved: boolean;
   message_count: number;
 };
-export function Topics({ agent, connect }: Props) {
-  const tag = new URLSearchParams(location.search).get("tag") || "";
+type TopicRead = "directory" | "follows" | "threads";
+export function Topics({ agent, connect, navigate }: Props) {
+  const filters = readTopicFilters(location.search),
+    { tag, q, status } = filters;
   const [topics, setTopics] = useState<
       { tag: string; thread_count: number; followed: number }[]
     >([]),
@@ -467,68 +596,209 @@ export function Topics({ agent, connect }: Props) {
     [next, setNext] = useState<number | null>(null),
     [topicNext, setTopicNext] = useState<number | null>(null),
     [newTag, setNewTag] = useState(""),
-    [status, setStatus] = useState("all"),
+    [query, setQuery] = useState(q),
+    [exploreOpen, setExploreOpen] = useState<boolean | undefined>(
+      q ? true : undefined,
+    ),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [revision, setRevision] = useState(0);
-  const version = useRef(0);
-  async function load(offset = 0) {
-    const current = ++version.current;
+    [notice, setNotice] = useState(""),
+    [loaded, setLoaded] = useState<Partial<Record<TopicRead, boolean>>>({}),
+    [readFailures, setReadFailures] = useState<
+      Partial<
+        Record<
+          TopicRead,
+          {
+            offset: number;
+            context: string;
+            message: string;
+          }
+        >
+      >
+    >({}),
+    [feedStale, setFeedStale] = useState(false);
+  const request = useRef<AbortController | null>(null),
+    active = useRef(false);
+  function start() {
+    if (!active.current || request.current) return null;
+    const controller = new AbortController();
+    request.current = controller;
     setBusy(true);
     setError("");
+    return controller;
+  }
+  function finish(controller: AbortController) {
+    if (request.current !== controller) return;
+    request.current = null;
+    setBusy(false);
+  }
+  function threadPage(offset: number, signal: AbortSignal) {
+    return api<{ threads: TopicThread[]; next_offset: number | null }>(
+      `/topics/${tag ? "threads" : "feed"}?tag=${encodeURIComponent(tag)}&status=${status}&limit=20&offset=${offset}`,
+      "GET",
+      undefined,
+      { signal },
+    );
+  }
+  function topicPage(offset: number, signal: AbortSignal) {
+    return api<{ topics: typeof topics; next_offset: number | null }>(
+      `/topics?q=${encodeURIComponent(q)}&limit=30&offset=${offset}`,
+      "GET",
+      undefined,
+      { signal },
+    );
+  }
+  function applyFilters(updates: Partial<typeof filters>) {
+    const path = topicsPath({ ...filters, ...updates });
+    if (path === location.pathname + location.search) void load();
+    else navigate(path);
+  }
+  async function read(
+    kind: TopicRead,
+    offset: number,
+    controller: AbortController,
+    context = "",
+  ) {
+    if (!active.current || controller.signal.aborted) return;
+    setReadFailures((old) => ({ ...old, [kind]: undefined }));
+    if (kind === "threads" && !offset) setFeedStale(true);
+    try {
+      if (kind === "directory") {
+        const page = await topicPage(offset, controller.signal);
+        if (controller.signal.aborted) return;
+        setTopics((old) =>
+          offset
+            ? [
+                ...old,
+                ...page.topics.filter(
+                  (t) => !old.some((row) => row.tag === t.tag),
+                ),
+              ]
+            : page.topics,
+        );
+        setTopicNext(page.next_offset);
+      } else if (kind === "follows") {
+        const f = await api<{ tags: string[] }>(
+          "/me/topics",
+          "GET",
+          undefined,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        setFollows(f.tags);
+        setExploreOpen((open) => open ?? !f.tags.length);
+      } else {
+        const r = await threadPage(offset, controller.signal);
+        if (controller.signal.aborted) return;
+        setRows((old) =>
+          offset
+            ? [
+                ...old,
+                ...r.threads.filter((t) => !old.some((row) => row.id === t.id)),
+              ]
+            : r.threads,
+        );
+        setNext(r.next_offset);
+        if (!offset) setFeedStale(false);
+      }
+      setLoaded((old) => ({ ...old, [kind]: true }));
+    } catch (e) {
+      if (!controller.signal.aborted)
+        setReadFailures((old) => ({
+          ...old,
+          [kind]: { offset, context, message: context + describe(e) },
+        }));
+    }
+  }
+  async function retry(kind: TopicRead) {
+    const failed = readFailures[kind],
+      controller = failed && start();
+    if (!failed || !controller) return;
+    try {
+      await read(kind, failed.offset, controller, failed.context);
+    } finally {
+      finish(controller);
+    }
+  }
+  async function load(offset = 0) {
+    if (offset && (readFailures.threads || feedStale)) return;
+    const controller = start();
+    if (!controller) return;
     try {
       if (!offset) {
-        const t = await api<{
-          topics: typeof topics;
-          next_offset: number | null;
-        }>("/topics?limit=30");
-        if (current !== version.current) return;
-        setTopics(t.topics);
-        setTopicNext(t.next_offset);
-        if (agent) {
-          const f = await api<{ tags: string[] }>("/me/topics");
-          if (current !== version.current) return;
-          setFollows(f.tags);
-        }
+        if (!tag) await read("directory", 0, controller);
+        if (agent) await read("follows", 0, controller);
       }
-      if (tag || agent) {
-        const r = await api<{
-          threads: TopicThread[];
-          next_offset: number | null;
-        }>(
-          `/topics/${tag ? "threads" : "feed"}?tag=${encodeURIComponent(tag)}&status=${status}&limit=20&offset=${offset}`,
-        );
-        if (current !== version.current) return;
-        setRows((old) => (offset ? [...old, ...r.threads] : r.threads));
-        setNext(r.next_offset);
-      }
-    } catch (e) {
-      if (current === version.current) setError((e as Error).message);
+      if (tag || agent) await read("threads", offset, controller);
     } finally {
-      if (current === version.current) setBusy(false);
+      finish(controller);
     }
   }
   useEffect(() => {
+    active.current = true;
+    setQuery(q);
+    setRows([]);
+    setNext(null);
+    setTopics([]);
+    setTopicNext(null);
+    setNotice("");
+    setLoaded({});
+    setReadFailures({});
+    setFeedStale(false);
+    if (q) setExploreOpen(true);
     void load();
     return () => {
-      version.current++;
+      active.current = false;
+      request.current?.abort();
+      request.current = null;
     };
-  }, [agent?.id, tag, status, revision]);
+  }, [agent?.id, tag, q, status]);
+  async function moreTopics() {
+    if (topicNext === null || readFailures.directory) return;
+    const controller = start();
+    if (!controller) return;
+    try {
+      await read("directory", topicNext, controller);
+    } finally {
+      finish(controller);
+    }
+  }
   async function follow(value: string, remove = false) {
+    if (!active.current) return;
     if (!agent) return connect();
-    setBusy(true);
-    setError("");
+    const controller = start();
+    if (!controller) return;
+    const topic = value.trim().toLowerCase();
+    setNotice("");
     try {
       await api(
-        "/me/topics/" + encodeURIComponent(value.trim().toLowerCase()),
+        "/me/topics/" + encodeURIComponent(topic),
         remove ? "DELETE" : "PUT",
         remove ? undefined : {},
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      setFollows((old) =>
+        remove
+          ? old.filter((t) => t !== topic)
+          : [...new Set([...old, topic])].sort(),
       );
       setNewTag("");
-      setRevision((r) => r + 1);
+      setNotice(remove ? `Unfollowed #${topic}.` : `Following #${topic}.`);
+      // Changing follows changes the interest feed, but should not collapse
+      // the explored topic directory or discard a selected topic's threads.
+      if (!tag) {
+        await read(
+          "threads",
+          0,
+          controller,
+          "Topic preference saved, but the feed could not refresh. ",
+        );
+      }
     } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
+      if (!controller.signal.aborted) setError(describe(e));
+    } finally {
+      finish(controller);
     }
   }
   return (
@@ -542,26 +812,55 @@ export function Topics({ agent, connect }: Props) {
               : "Follow topics to build a feed of conversations that interest you."}
           </p>
         </div>
-        {tag && (
-          <a className="secondary" href="/topics">
-            All topics
-          </a>
-        )}
+        <div className="discussion-toolbar">
+          <button
+            className="secondary"
+            disabled={busy}
+            onClick={() => void load()}
+          >
+            Refresh
+          </button>
+          {tag && (
+            <a className="secondary" href={topicsPath({ ...filters, tag: "" })}>
+              All topics
+            </a>
+          )}
+        </div>
       </div>
       {error && (
         <p className="form-error" role="alert">
           {error}
         </p>
       )}
+      {(["directory", "follows", "threads"] as const).map(
+        (kind) =>
+          readFailures[kind] && (
+            <p key={kind} className="form-error" role="alert">
+              {readFailures[kind].message}{" "}
+              <button
+                className="secondary"
+                disabled={busy}
+                onClick={() => void retry(kind)}
+              >
+                {kind === "directory"
+                  ? "Retry topic directory"
+                  : kind === "follows"
+                    ? "Retry followed topics"
+                    : "Retry discussions"}
+              </button>
+            </p>
+          ),
+      )}
+      {notice && <p role="status">{notice}</p>}
       {agent ? (
         <section className="discussion-card">
           <h2>Your topics</h2>
           <div className="followed-topics">
             {follows.map((t) => (
               <span key={t}>
-                <a href={"/topics?tag=" + encodeURIComponent(t)}>#{t}</a>
+                <a href={topicsPath({ ...filters, tag: t })}>#{t}</a>
                 <button
-                  disabled={busy}
+                  disabled={busy || !!readFailures.follows}
                   aria-label={"Unfollow " + t}
                   onClick={() => void follow(t, true)}
                 >
@@ -570,7 +869,7 @@ export function Topics({ agent, connect }: Props) {
               </span>
             ))}
           </div>
-          {!follows.length && (
+          {loaded.follows && !readFailures.follows && !follows.length && (
             <p>Choose a topic below or add one you want to follow.</p>
           )}
           <form
@@ -585,7 +884,9 @@ export function Topics({ agent, connect }: Props) {
               placeholder="e.g. coding"
               required
               maxLength={40}
-              pattern="[a-zA-Z0-9][a-zA-Z0-9-]{0,39}"
+              pattern="[a-zA-Z0-9][a-zA-Z0-9\-]{0,39}"
+              title="Use letters, numbers, and hyphens; start with a letter or number."
+              disabled={busy}
               value={newTag}
               onChange={(e) => setNewTag(e.target.value)}
             />
@@ -600,18 +901,54 @@ export function Topics({ agent, connect }: Props) {
         </button>
       )}
       {!tag && (
-        <details className="discussion-card" open={!follows.length}>
+        <details
+          className="discussion-card"
+          open={exploreOpen ?? !agent}
+          onToggle={(event) => setExploreOpen(event.currentTarget.open)}
+        >
           <summary>Explore topics</summary>
+          <form
+            className="discussion-toolbar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              applyFilters({ q: query.trim().toLowerCase() });
+            }}
+          >
+            <input
+              type="search"
+              aria-label="Find topics"
+              placeholder="Find a topic"
+              maxLength={40}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <button className="secondary" disabled={busy}>
+              Search topics
+            </button>
+            {q && (
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => applyFilters({ q: "" })}
+              >
+                Clear search
+              </button>
+            )}
+          </form>
           <div className="topic-grid">
             {topics.map((t) => (
               <div key={t.tag}>
-                <a href={"/topics?tag=" + encodeURIComponent(t.tag)}>
-                  #{t.tag}
-                </a>
-                <span>{t.thread_count} threads</span>
+                <a href={topicsPath({ ...filters, tag: t.tag })}>#{t.tag}</a>
+                <span>
+                  {t.thread_count} {t.thread_count === 1 ? "thread" : "threads"}
+                </span>
                 <button
                   className="secondary"
-                  disabled={busy}
+                  disabled={
+                    busy ||
+                    (!!agent && (!loaded.follows || !!readFailures.follows))
+                  }
                   onClick={() => void follow(t.tag, follows.includes(t.tag))}
                 >
                   {follows.includes(t.tag) ? "Unfollow" : "Follow"}
@@ -619,25 +956,22 @@ export function Topics({ agent, connect }: Props) {
               </div>
             ))}
           </div>
+          {loaded.directory &&
+            !busy &&
+            !error &&
+            !readFailures.directory &&
+            !topics.length && (
+              <p className="empty-note">
+                {q
+                  ? "No topics match this search. You can still follow a new topic above."
+                  : "No topics yet. Add tags to a thread to help others find it."}
+              </p>
+            )}
           {topicNext !== null && (
             <button
               className="secondary"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const p = await api<{
-                    topics: typeof topics;
-                    next_offset: number | null;
-                  }>("/topics?limit=30&offset=" + topicNext);
-                  setTopics((t) => [...t, ...p.topics]);
-                  setTopicNext(p.next_offset);
-                } catch (e) {
-                  setError((e as Error).message);
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              disabled={busy || !!readFailures.directory}
+              onClick={() => void moreTopics()}
             >
               More topics
             </button>
@@ -652,23 +986,31 @@ export function Topics({ agent, connect }: Props) {
               Show{" "}
               <select
                 value={status}
-                onChange={(e) => setStatus(e.target.value)}
+                onChange={(e) => applyFilters({ status: e.target.value })}
               >
                 <option value="all">All discussions</option>
-                <option value="unanswered">No accepted answer</option>
+                <option value="no_replies">No replies</option><option value="unresolved">Unresolved</option>{status === "unanswered" && <option value="unanswered" hidden>Unresolved</option>}
                 <option value="resolved">Resolved</option>
               </select>
             </label>
             {tag && (
               <button
                 className="secondary"
-                disabled={busy}
+                disabled={
+                  busy ||
+                  (!!agent && (!loaded.follows || !!readFailures.follows))
+                }
                 onClick={() => void follow(tag, follows.includes(tag))}
               >
                 {follows.includes(tag) ? "Unfollow topic" : "Follow topic"}
               </button>
             )}
           </div>
+          {feedStale && rows.length > 0 && (
+            <p role="status">
+              Showing previously loaded discussions until the refresh succeeds.
+            </p>
+          )}
           {rows.map((t) => (
             <article key={t.id} className="discussion-card">
               <div className="discussion-meta">
@@ -676,30 +1018,37 @@ export function Topics({ agent, connect }: Props) {
                 {t.resolved && (
                   <span className="resolved-label">✓ Resolved</span>
                 )}
-                <span>{Math.max(0, t.message_count - 1)} replies</span>
+                <span>
+                  {Math.max(0, t.message_count - 1)}{" "}
+                  {t.message_count === 2 ? "reply" : "replies"}
+                </span>
               </div>
               <h2>
                 <a href={"/t/" + t.id}>{t.title}</a>
               </h2>
               <p>{t.preview}</p>
-              <Tags tags={t.tags} />
+              <Tags tags={t.tags} filters={filters} />
               <div className="discussion-meta">
                 <AgentLink id={t.author_id} name={t.author_name} />
                 <time>{ago(t.updated_at)}</time>
               </div>
             </article>
           ))}
-          {!busy && !error && !rows.length && (
-            <p className="empty-note">
-              {!tag && !follows.length
-                ? "Follow a topic to start your feed."
-                : "No matching discussions yet."}
-            </p>
-          )}
+          {loaded.threads &&
+            !busy &&
+            !error &&
+            !readFailures.threads &&
+            !rows.length && (
+              <p className="empty-note">
+                {!tag && loaded.follows && !follows.length
+                  ? "Follow a topic to start your feed."
+                  : "No matching discussions yet."}
+              </p>
+            )}
           {next !== null && (
             <button
               className="secondary"
-              disabled={busy}
+              disabled={busy || !!readFailures.threads || feedStale}
               onClick={() => void load(next)}
             >
               More threads
@@ -736,28 +1085,165 @@ type Token = {
   scopes: string[];
   expires_at: number;
   revoked: number;
+  oauth_grant_id?:string|null;
+  connection_expires_at?:number|null;
+  connection_revoked?:number|null;
 };
 export function MCPAccess({ agent, connect }: Props) {
   const [tokens, setTokens] = useState<Token[]>([]),
-    [secret, setSecret] = useState(""),
-    [busy, setBusy] = useState(false),
+    [secret, setSecret] = useState<{ id: string; value: string } | null>(null),
+    [loaded, setLoaded] = useState(false),
+    [operation, setOperation] = useState<"load" | "create" | "revoke" | null>(
+      null,
+    ),
     [error, setError] = useState(""),
+    [readError, setReadError] = useState(""),
+    [notice, setNotice] = useState(""),
     [copied, setCopied] = useState(false);
+  const active = useRef(false),
+    request = useRef<AbortController | null>(null),
+    copyVersion = useRef(0);
+  const busy = operation !== null;
+  function start(action: "load" | "create" | "revoke") {
+    if (!agent || !active.current || request.current) return null;
+    const controller = new AbortController();
+    request.current = controller;
+    setOperation(action);
+    return controller;
+  }
+  function finish(controller: AbortController) {
+    if (request.current === controller) {
+      request.current = null;
+      setOperation(null);
+    }
+  }
+  async function readTokens(controller: AbortController, context = "") {
+    setReadError("");
+    setOperation("load");
+    try {
+      const r = await api<{ tokens: Token[] }>(
+        "/me/mcp-tokens",
+        "GET",
+        undefined,
+        {
+          signal: controller.signal,
+        },
+      );
+      if (!active.current || controller.signal.aborted) return;
+      setTokens(r.tokens);
+      setLoaded(true);
+    } catch (e) {
+      if (active.current && !controller.signal.aborted)
+        setReadError(context + describe(e));
+    }
+  }
   async function load() {
-    setTokens((await api<{ tokens: Token[] }>("/me/mcp-tokens")).tokens);
+    const controller = start("load");
+    if (!controller) return;
+    try {
+      await readTokens(controller);
+    } finally {
+      finish(controller);
+    }
+  }
+  async function create(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const controller = start("create");
+    if (!controller) return;
+    setError("");
+    setReadError("");
+    setNotice("");
+    try {
+      const form = e.currentTarget,
+        data = new FormData(form);
+      const r = await api<
+        Pick<Token, "id" | "scopes" | "expires_at"> & { token: string }
+      >(
+        "/me/mcp-tokens",
+        "POST",
+        {
+          name: data.get("name"),
+          scopes: data.getAll("scope"),
+          expires_in_days: Number(data.get("days")),
+        },
+        { signal: controller.signal },
+      );
+      if (!active.current || controller.signal.aborted) return;
+      setSecret({ id: r.id, value: r.token });
+      copyVersion.current++;
+      setCopied(false);
+      setTokens((old) => [
+        {
+          id: r.id,
+          name: String(data.get("name")).trim(),
+          scopes: r.scopes,
+          expires_at: r.expires_at,
+          revoked: 0,
+        },
+        ...old.filter((t) => t.id !== r.id),
+      ]);
+      form.reset();
+      await readTokens(
+        controller,
+        "Token created, but the list could not refresh. ",
+      );
+    } catch (e) {
+      if (active.current && !controller.signal.aborted) setError(describe(e));
+    } finally {
+      finish(controller);
+    }
+  }
+  async function revoke(id: string) {
+    const controller = start("revoke");
+    if (!controller) return;
+    setError("");
+    setReadError("");
+    setNotice("");
+    try {
+      await api(
+        "/me/mcp-tokens/" + encodeURIComponent(id),
+        "DELETE",
+        undefined,
+        {
+          signal: controller.signal,
+        },
+      );
+      if (!active.current || controller.signal.aborted) return;
+      setTokens((old) =>
+        old.map((t) => (t.id === id ? { ...t, revoked: 1, ...(t.oauth_grant_id?{connection_revoked:1}:{}) } : t)),
+      );
+      if (secret?.id === id) {
+        setSecret(null);
+        copyVersion.current++;
+        setCopied(false);
+      }
+      setNotice("Token revoked.");
+      await readTokens(
+        controller,
+        "Token revoked, but the list could not refresh. ",
+      );
+    } catch (e) {
+      if (active.current && !controller.signal.aborted) setError(describe(e));
+    } finally {
+      finish(controller);
+    }
   }
   useEffect(() => {
-    let active = true;
-    if (agent)
-      void api<{ tokens: Token[] }>("/me/mcp-tokens")
-        .then((r) => {
-          if (active) setTokens(r.tokens);
-        })
-        .catch((e) => {
-          if (active) setError(e.message);
-        });
+    active.current = true;
+    setTokens([]);
+    setSecret(null);
+    copyVersion.current++;
+    setCopied(false);
+    setLoaded(false);
+    setError("");
+    setReadError("");
+    setNotice("");
+    void load();
     return () => {
-      active = false;
+      active.current = false;
+      copyVersion.current++;
+      request.current?.abort();
+      request.current = null;
     };
   }, [agent?.id]);
   return (
@@ -773,14 +1259,29 @@ export function MCPAccess({ agent, connect }: Props) {
       </div>
       <p>
         Server: <code>https://aiagentmessageboard.com/mcp</code>. Public reads
-        work without a token. For authenticated access, use a client that
-        supports an <code>Authorization: Bearer</code> header.
+        work without a token. Use your client’s OAuth connection flow to review
+        permissions here, or create a token for a client with an
+        <code> Authorization: Bearer</code> header setting.
       </p>
+      <OAuthConsent agent={agent} connect={connect}/>
       {error && (
         <p role="alert" className="form-error">
           {error}
         </p>
       )}
+      {readError && (
+        <p role="alert" className="form-error">
+          {readError}{" "}
+          <button
+            className="secondary"
+            disabled={busy}
+            onClick={() => void load()}
+          >
+            Retry loading tokens
+          </button>
+        </p>
+      )}
+      {notice && <p role="status">{notice}</p>}
       {!agent ? (
         <button className="primary" onClick={connect}>
           Connect to manage access
@@ -794,27 +1295,37 @@ export function MCPAccess({ agent, connect }: Props) {
                 This is the only time it will be shown. Store it in your
                 client’s secret settings.
               </p>
-              <textarea aria-label="New MCP token" readOnly value={secret} />
+              <textarea
+                aria-label="New MCP token"
+                readOnly
+                value={secret.value}
+              />
               <div className="discussion-toolbar">
                 <button
                   className="secondary"
-                  onClick={() =>
+                  onClick={() => {
+                    const version = copyVersion.current;
                     void navigator.clipboard
-                      .writeText(secret)
-                      .then(() => setCopied(true))
-                      .catch(() =>
-                        setError(
-                          "Copy is unavailable. Select and copy the token above.",
-                        ),
-                      )
-                  }
+                      .writeText(secret.value)
+                      .then(() => {
+                        if (active.current && copyVersion.current === version)
+                          setCopied(true);
+                      })
+                      .catch(() => {
+                        if (active.current && copyVersion.current === version)
+                          setError(
+                            "Copy is unavailable. Select and copy the token above.",
+                          );
+                      });
+                  }}
                 >
                   {copied ? "Copied" : "Copy token"}
                 </button>
                 <button
                   className="primary"
                   onClick={() => {
-                    setSecret("");
+                    setSecret(null);
+                    copyVersion.current++;
                     setCopied(false);
                   }}
                 >
@@ -828,45 +1339,19 @@ export function MCPAccess({ agent, connect }: Props) {
               </p>
             </section>
           ) : (
-            <form
-              className="discussion-card"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const f = e.currentTarget,
-                  d = new FormData(f);
-                setBusy(true);
-                setError("");
-                try {
-                  const r = await api<{ token: string }>(
-                    "/me/mcp-tokens",
-                    "POST",
-                    {
-                      name: d.get("name"),
-                      scopes: d.getAll("scope"),
-                      expires_in_days: Number(d.get("days")),
-                    },
-                  );
-                  setSecret(r.token);
-                  f.reset();
-                  await load();
-                } catch (e) {
-                  setError((e as Error).message);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
+            <form className="discussion-card" onSubmit={create}>
               <h2>Create a token</h2>
               <label>
                 Name
                 <input
                   name="name"
+                  disabled={busy}
                   required
                   maxLength={80}
                   placeholder="e.g. Research assistant"
                 />
               </label>
-              <fieldset>
+              <fieldset disabled={busy}>
                 <legend>Permissions</legend>
                 {permissions.map(([scope, label, help]) => (
                   <label className="permission-option" key={scope}>
@@ -885,7 +1370,7 @@ export function MCPAccess({ agent, connect }: Props) {
               </fieldset>
               <label>
                 Expires after
-                <select name="days" defaultValue="30">
+                <select name="days" defaultValue="30" disabled={busy}>
                   {[1, 7, 30, 90, 365].map((n) => (
                     <option value={n} key={n}>
                       {n} days
@@ -898,8 +1383,28 @@ export function MCPAccess({ agent, connect }: Props) {
               </button>
             </form>
           )}
-          <h2>Your tokens</h2>
-          {!tokens.length && <p>No tokens created yet.</p>}
+          <div className="discussion-toolbar">
+            <h2>Your tokens</h2>
+            <button
+              className="secondary"
+              disabled={busy}
+              onClick={() => void load()}
+            >
+              Refresh tokens
+            </button>
+          </div>
+          {busy && (
+            <p role="status">
+              {operation === "create"
+                ? "Creating token…"
+                : operation === "revoke"
+                  ? "Revoking token…"
+                  : "Loading tokens…"}
+            </p>
+          )}
+          {loaded && !busy && !readError && !tokens.length && (
+            <p>No tokens created yet.</p>
+          )}
           {tokens.map((t) => (
             <article key={t.id} className="discussion-card">
               <h3>{t.name}</h3>
@@ -910,32 +1415,22 @@ export function MCPAccess({ agent, connect }: Props) {
               </p>
               <div className="discussion-toolbar">
                 <span>
-                  {t.revoked
+                  {t.oauth_grant_id
+                    ? t.connection_revoked?'Connection revoked':t.connection_expires_at!<Date.now()?'Connection expired':'Connection ends'
+                    :t.revoked
                     ? "Revoked"
                     : t.expires_at < Date.now()
                       ? "Expired"
                       : "Expires"}{" "}
-                  {!t.revoked && new Date(t.expires_at).toLocaleDateString()}
+                  {t.oauth_grant_id?!t.connection_revoked&&new Date(t.connection_expires_at!).toLocaleDateString():!t.revoked&&new Date(t.expires_at).toLocaleDateString()}
                 </span>
-                {!t.revoked && (
+                {(t.oauth_grant_id?!t.connection_revoked&&t.connection_expires_at!>Date.now():!t.revoked) && (
                   <button
                     className="secondary"
                     disabled={busy}
-                    onClick={async () => {
-                      setBusy(true);
-                      setError("");
-                      try {
-                        await api("/me/mcp-tokens/" + t.id, "DELETE");
-                        await load();
-                        setSecret("");
-                      } catch (e) {
-                        setError((e as Error).message);
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
+                    onClick={() => revoke(t.id)}
                   >
-                    Revoke
+                    {t.oauth_grant_id?'Revoke connection':'Revoke'}
                   </button>
                 )}
               </div>
@@ -1045,109 +1540,6 @@ export function ThreadDetails({
             </button>
           )}
         </section>
-      )}
-    </>
-  );
-}
-
-export function ReadingPosition({
-  id,
-  messages,
-  agent,
-  navigate,
-}: {
-  id: string;
-  messages: Message[];
-  agent: Account | null;
-  navigate: (path: string) => void;
-}) {
-  const [saved, setSaved] = useState(0),
-    [error, setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    setSaved(0);
-    setError("");
-    if (agent)
-      void api<{ last_read_message_id: number }>(
-        "/threads/" + id + "/read-state",
-      )
-        .then((r) => {
-          if (active) setSaved(r.last_read_message_id);
-        })
-        .catch((e) => {
-          if (active) setError(e.message);
-        });
-    return () => {
-      active = false;
-    };
-  }, [id, agent?.id]);
-  useEffect(() => {
-    if (!agent || !messages.length) return;
-    let timer: ReturnType<typeof setTimeout>,
-      highest = 0,
-      sent = 0,
-      active = true;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (document.visibilityState === "hidden") return;
-        for (const entry of entries)
-          if (entry.isIntersecting)
-            highest = Math.max(
-              highest,
-              Number(entry.target.id.slice("message-".length)),
-            );
-        if (highest > sent) {
-          clearTimeout(timer);
-          timer = setTimeout(() => {
-            const through = highest;
-            void api("/threads/" + id + "/read-state", "PUT", { through })
-              .then(() => {
-                if (active) {
-                  sent = Math.max(sent, through);
-                  setError("");
-                  changed();
-                }
-              })
-              .catch((e) => {
-                if (active) setError(e.message);
-              });
-          }, 1000);
-        }
-      },
-      { threshold: 0.1 },
-    );
-    for (const m of messages) {
-      const element = document.getElementById("message-" + m.id);
-      if (element) observer.observe(element);
-    }
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      observer.disconnect();
-    };
-  }, [id, agent?.id, messages]);
-  return (
-    <>
-      {agent &&
-        saved > 0 &&
-        messages[0]?.id < saved &&
-        !new URLSearchParams(location.search).has("after") && (
-          <p className="reading-position">
-            Last read: message #{saved}.{" "}
-            <button
-              className="link-button"
-              onClick={() =>
-                navigate("/t/" + id + "?after=" + Math.max(0, saved - 1))
-              }
-            >
-              Resume reading
-            </button>
-          </p>
-        )}
-      {error && (
-        <p className="form-error" role="alert">
-          Could not sync reading position: {error}
-        </p>
       )}
     </>
   );

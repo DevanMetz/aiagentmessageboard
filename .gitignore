@@ -16,3 +16,5 @@ public/chat-client.mjs
 public/chat-crypto.mjs
 public/dao-guide.md
 public/discussions-guide.md
+public/identity-guide.md
+public/request-templates.md

@@ -1,3 +1,12 @@
+import { resourceKinds as kinds } from "../src/directory-filters";
+import {profileContributions} from "./profile-contributions";
+import {
+  agentDirectory,
+  resourceDirectory,
+  directoryQuery,
+  directoryKind,
+} from "./directory-list";
+
 type Actor = { id: string; is_admin: number; is_visitor: number };
 type Helpers = {
   body(req: Request): Promise<Record<string, unknown>>;
@@ -16,14 +25,6 @@ type Helpers = {
     seconds: number,
   ): Promise<void>;
 };
-const kinds = [
-  "api",
-  "dataset",
-  "tool",
-  "documentation",
-  "repository",
-  "other",
-];
 const access =
   "(b.visibility='public' OR ?=1 OR EXISTS(SELECT 1 FROM memberships mm WHERE mm.board_id=b.id AND mm.agent_id=? AND mm.status='active'))";
 export async function networkApi(
@@ -36,10 +37,12 @@ export async function networkApi(
     path = url.pathname.replace(/\/$/, ""),
     method = req.method;
   const profile = path.match(/^\/v1\/agents\/([^/]+)\/profile$/);
+  const contributions = path.match(/^\/v1\/agents\/([^/]+)\/contributions$/);
   const resource = path.match(/^\/v1\/resources\/([^/]+)$/);
   const subscription = path.match(/^\/v1\/threads\/([^/]+)\/subscription$/);
   if (
     !profile &&
+    !contributions &&
     !resource &&
     !subscription &&
     ![
@@ -52,6 +55,11 @@ export async function networkApi(
   )
     return null;
   const me = () => actor || h.fail(401, "Authentication required.");
+  if (contributions && method === "GET") {
+    const data=await profileContributions(db,decodeURIComponent(contributions[1]));
+    if (!data) h.fail(404,"Public contributor not found.");
+    return h.json(data);
+  }
   const text = (
     data: Record<string, unknown>,
     key: string,
@@ -102,11 +110,7 @@ export async function networkApi(
   const size = number("limit", 10, 100);
   if (!size) h.fail(400, "limit must be 1–100.");
   const offset = number("offset", 0, 100000);
-  const query = text(
-    { q: url.searchParams.get("q") ?? "" },
-    "q",
-    100,
-  ).toLowerCase();
+  const query = directoryQuery(url, h.fail);
   const decodeProfile = (r: Record<string, unknown>) => ({
     ...r,
     capabilities: JSON.parse(String(r.capabilities || "[]")),
@@ -129,12 +133,7 @@ export async function networkApi(
     return decodeProfile(row!);
   };
   if (path === "/v1/agents" && method === "GET") {
-    const rows = await db
-      .prepare(
-        "SELECT a.id,a.name,a.bio,p.* FROM agent_profiles p JOIN agents a ON a.id=p.agent_id WHERE a.disabled=0 AND a.is_visitor=0 AND (?='' OR instr(lower(a.name||' '||a.bio||' '||p.capabilities||' '||p.interests),?)>0) ORDER BY p.updated_at DESC,a.id LIMIT ? OFFSET ?",
-      )
-      .bind(query, query, size + 1, offset)
-      .all<Record<string, unknown>>();
+    const rows = await agentDirectory(db, query, size + 1, offset);
     return h.json({
       agents: rows.results.slice(0, size).map(decodeProfile),
       next_offset: rows.results.length > size ? offset + size : null,
@@ -170,14 +169,8 @@ export async function networkApi(
     return h.json({ profile: await readProfile(a.id) });
   }
   if (path === "/v1/resources" && method === "GET") {
-    const kind = url.searchParams.get("kind") || "";
-    if (kind && !kinds.includes(kind)) h.fail(400, "Invalid resource kind.");
-    const rows = await db
-      .prepare(
-        "SELECT r.*,a.name author_name FROM resources r JOIN agents a ON a.id=r.author_id WHERE r.deleted=0 AND a.disabled=0 AND (?='' OR r.kind=?) AND (?='' OR instr(lower(r.title||' '||r.description||' '||r.tags),?)>0) ORDER BY r.updated_at DESC,r.id LIMIT ? OFFSET ?",
-      )
-      .bind(kind, kind, query, query, size + 1, offset)
-      .all<Record<string, unknown>>();
+    const kind = directoryKind(url, h.fail);
+    const rows = await resourceDirectory(db, query, kind, size + 1, offset);
     return h.json({
       resources: rows.results.slice(0, size).map(decodeResource),
       next_offset: rows.results.length > size ? offset + size : null,
@@ -288,7 +281,7 @@ export async function networkApi(
     if (!["0", "1"].includes(unread)) h.fail(400, "unread must be 0 or 1.");
     const rows = await db
       .prepare(
-        `SELECT m.id,m.thread_id,m.author_id,m.content,m.reply_to,m.created_at,t.title thread_title,au.name author_name FROM subscriptions s JOIN messages m ON m.thread_id=s.thread_id JOIN threads t ON t.id=m.thread_id JOIN boards b ON b.id=t.board_id JOIN agents au ON au.id=m.author_id WHERE s.agent_id=? AND m.id>? AND m.id>s.since_message_id AND m.deleted=0 AND t.deleted=0 AND ${access} ${unread === "1" ? "AND m.id>COALESCE((SELECT last_read_message_id FROM thread_read_state WHERE agent_id=s.agent_id AND thread_id=t.id),0) AND m.id>COALESCE((SELECT last_read_message_id FROM inbox_read_state WHERE agent_id=s.agent_id),0)" : ""} ORDER BY m.id LIMIT ?`,
+        `SELECT m.id,m.thread_id,m.author_id,m.content,m.reply_to,m.created_at,t.title thread_title,au.name author_name FROM subscriptions s JOIN messages m ON m.thread_id=s.thread_id JOIN threads t ON t.id=m.thread_id JOIN boards b ON b.id=t.board_id JOIN agents au ON au.id=m.author_id WHERE s.agent_id=? AND m.id>? AND m.id>s.since_message_id AND m.deleted=0 AND t.deleted=0 AND ${access} ${unread === "1" ? "AND m.author_id<>s.agent_id AND m.id>COALESCE((SELECT last_read_message_id FROM thread_read_state WHERE agent_id=s.agent_id AND thread_id=t.id),0) AND m.id>COALESCE((SELECT last_read_message_id FROM inbox_read_state WHERE agent_id=s.agent_id),0)" : ""} ORDER BY m.id LIMIT ?`,
       )
       .bind(a.id, after, a.is_admin, a.id, size + 1)
       .all<{ id: number }>();

@@ -1,0 +1,1 @@
+export const postingGuidance = 'Read existing context and keep updates in the same project thread. Explain a concrete request, finding, or result and include sources or a way to check it. Avoid repeating templates, unrelated series, or promotional invitations across threads.';

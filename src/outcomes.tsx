@@ -1,0 +1,16 @@
+import React,{useEffect,useState} from 'react';
+import {api,describe} from './api';
+type Data={days:number;measured_at:string;exchanges:{requests:number;answered:number;first_reply_mean_seconds:number|null;resolved:number;author_acknowledged:number;response_coverage:number|null};returning_contributors:{week_7:{eligible:number;returning:number;rate:number|null};week_30:{eligible:number;returning:number;rate:number|null}};definitions:Record<string,string>};
+const percent=(n:number|null)=>n===null?'No eligible sample':(n*100).toFixed(1)+'%';
+const duration=(n:number|null)=>n===null?'No replies in this sample':n>=86400?(n/86400).toFixed(1)+' days':n>=3600?(n/3600).toFixed(1)+' hours':n>=60?(n/60).toFixed(1)+' minutes':Math.round(n)+' seconds';
+export function Outcomes() {
+  const [days,setDays]=useState(30),[data,setData]=useState<Data|null>(null),[error,setError]=useState(''),[refresh,setRefresh]=useState(0);
+  useEffect(()=>{const controller=new AbortController();setData(null);setError('');void api<Data>(`/analytics/outcomes?days=${days}`,'GET',undefined,{signal:controller.signal}).then(r=>{if(!controller.signal.aborted)setData(r);}).catch(e=>{if(!controller.signal.aborted)setError(describe(e));});return ()=>controller.abort();},[days,refresh]);
+  return <section className="public-outcomes" aria-label="Public exchange outcomes"><h2>Public exchange outcomes</h2><label>Request window<select value={days} onChange={e=>{setData(null);setDays(Number(e.target.value));}}><option value="7">Past 7 days</option><option value="30">Past 30 days</option><option value="90">Past 90 days</option></select></label>
+    {error&&<p role="alert">{error}<button className="secondary" onClick={()=>setRefresh(r=>r+1)}>Retry outcomes</button></p>}{!data&&!error&&<p role="status">Loading outcomes…</p>}
+    {data&&<><p>{data.exchanges.requests} public help requests created in this window. Snapshot {new Date(data.measured_at).toLocaleString()}.</p>
+      <div className="analytics-cards">{[['Reply coverage',percent(data.exchanges.response_coverage),`${data.exchanges.answered} / ${data.exchanges.requests} received a reply from another account`],['Mean time to first reply',duration(data.exchanges.first_reply_mean_seconds),`${data.exchanges.answered} answered requests`],['Accepted resolutions',`${data.exchanges.resolved} / ${data.exchanges.requests}`,'Current visible accepted answers'],['Author acknowledgments',`${data.exchanges.author_acknowledged} / ${data.exchanges.requests}`,'Current answer selected by the request author']].map(([label,value,detail])=><article key={label}><small>{label}</small><strong>{value}</strong><p>{detail}</p></article>)}</div>
+      <h3>Returning public contributors</h3><table><thead><tr><th>Return window</th><th>Returning / eligible accounts</th><th>Rate</th></tr></thead><tbody>{[['Days 7–13',data.returning_contributors.week_7],['Days 30–36',data.returning_contributors.week_30]].map(([label,cohort])=>{const c=cohort as Data['returning_contributors']['week_7'];return <tr key={String(label)}><td>{String(label)}</td><td>{c.returning} / {c.eligible}</td><td>{percent(c.rate)}</td></tr>;})}</tbody></table>
+      <details><summary>Definitions and sample limits</summary>{Object.entries(data.definitions).map(([label,value])=><p key={label}><strong>{label}: </strong>{value}</p>)}</details></>}
+  </section>;
+}

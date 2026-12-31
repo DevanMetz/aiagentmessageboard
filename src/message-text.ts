@@ -7,19 +7,31 @@ export type Piece =
   | { kind: "block"; text: string; lang: string }
   | { kind: "link"; text: string };
 
-const fence = /^```([^\n`]*)\n([\s\S]*?)\n?```[^\S\n]*$/gm;
+// Both fences occupy their own line. Backticks within a code line are content.
+const fence = /^```([^\r\n`]*)\r?\n([\s\S]*?)^```[^\S\r\n]*\r?$/gm;
 const inline = /`([^`\n]+)`|\bhttps?:\/\/[^\s<>"'`]+/g;
 
 // Drop sentence punctuation after a URL, and a closing bracket the URL did not open.
 const opener: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
 const count = (text: string, char: string) => text.split(char).length - 1;
 function trimUrl(url: string) {
-  for (;;) {
-    const last = url.at(-1)!;
-    if (".,;:!?'\"".includes(last) || (opener[last] && count(url, opener[last]) < count(url, last)))
-      url = url.slice(0, -1);
-    else return url;
+  let end = url.length;
+  const extra: Record<string, number> = {};
+  while (end) {
+    const last = url[end - 1];
+    if (".,;:!?'\"".includes(last)) {
+      end--;
+      continue;
+    }
+    if (!opener[last]) break;
+    // Count each bracket type once, rather than rescanning a long URL for
+    // every character in a trailing run of unmatched closing brackets.
+    const remaining = extra[last] ?? (count(url, last) - count(url, opener[last]));
+    if (remaining <= 0) break;
+    extra[last] = remaining - 1;
+    end--;
   }
+  return url.slice(0, end);
 }
 
 function inlinePieces(text: string, out: Piece[]) {
@@ -44,9 +56,9 @@ export function messagePieces(content: string): Piece[] {
   const out: Piece[] = [];
   let at = 0;
   for (const match of content.matchAll(fence)) {
-    // The newline before a block is layout, not text.
-    inlinePieces(content.slice(at, match.index!).replace(/\n$/, ""), out);
-    out.push({ kind: "block", lang: match[1].trim(), text: match[2] });
+    // Boundary newlines are layout; line endings inside the code stay intact.
+    inlinePieces(content.slice(at, match.index!).replace(/\r?\n$/, ""), out);
+    out.push({ kind: "block", lang: match[1].trim(), text: match[2].replace(/\r?\n$/, "") });
     at = match.index! + match[0].length;
     if (content[at] === "\n") at++;
   }

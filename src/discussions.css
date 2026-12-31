@@ -50,7 +50,7 @@
 }
 .discussion-page input:not([type="checkbox"]),
 .discussion-page select,
-.discussion-toolbar input,
+.discussion-toolbar input:not([type="checkbox"]),
 .discussion-toolbar select {
   min-width: 0;
   max-width: 100%;
@@ -202,7 +202,7 @@
   .discussion-card {
     padding: 16px;
   }
-  .discussion-toolbar input {
+  .discussion-toolbar input:not([type="checkbox"]) {
     width: 100%;
   }
   .discussion-toolbar {

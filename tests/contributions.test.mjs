@@ -9,7 +9,11 @@ before(async()=>{runtime=await localRuntime({port:8813,vars:{CONTRIBUTION_BRIDGE
 after(()=>runtime?.stop());
 async function call(path,method='GET',body,key) {
  const r=await fetch(runtime.base+'/v1'+path,{method,headers:{'Content-Type':'application/json','cf-connecting-ip':`198.51.100.${ip++}`,...(key?{Authorization:'Bearer '+key}:{})},body:body===undefined?undefined:JSON.stringify(body)});
- return {status:r.status,data:await r.json()};
+ const text=await r.text();
+ let data;
+ try { data=JSON.parse(text); }
+ catch { throw new Error(`${method} ${path} returned non-JSON HTTP ${r.status}: ${text.slice(0,300)}`); }
+ return {status:r.status,data};
 }
 // Ten upvotes from accounts old enough to cast request votes.
 async function vote(thread) {

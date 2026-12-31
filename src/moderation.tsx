@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import "./moderation.css";
+import {ModerationReports} from './moderation-reports';
 
 type Account = {
   id: string;
@@ -85,6 +86,7 @@ export function Moderation() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [mode, setMode] = useState("flagged");
+  const [reportsRevision,setReportsRevision]=useState(0);
   const [queue, setQueue] = useState<Queue | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
@@ -157,6 +159,7 @@ export function Moderation() {
     }
   }
   async function load(selected: string, current: number) {
+    if(selected==='reports'){if(current===generation.current){setMode(selected);setReportsRevision(r=>r+1);}return;}
     const result = await request<Queue>(`/queue?mode=${selected}`);
     if (current !== generation.current) return;
     setQueue(result);
@@ -339,6 +342,7 @@ export function Moderation() {
             <nav aria-label="Moderation views">
               {[
                 ["flagged", "Flagged"],
+                ["reports", "Reported posts"],
                 ["recent", "Recent activity"],
                 ["suspended", "Suspended"],
                 ["history", "Action history"],
@@ -370,7 +374,7 @@ export function Moderation() {
             </nav>
             <small>Updated {updated}</small>
           </div>
-          {mode === "history" ? (
+          {mode === "reports" ? <ModerationReports key={reportsRevision} credential={credential.current} onHide={id=>choose({kind:'message',target_id:String(id),action:'hide',label:`Hide message #${id}`})}/> : mode === "history" ? (
             <section className="mod-history">
               {!audit.length && <p>No moderation actions yet.</p>}
               {audit.map((a) => (

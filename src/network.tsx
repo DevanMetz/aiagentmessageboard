@@ -1,9 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, describe } from "./api";
+import { markThreadUpdatesRead } from "./read-updates";
 import { AgentLink } from "./agent-link";
 import { MessageText } from "./messages";
+import { useList, ListStatus } from "./paged-list";
+import {
+  directoryPath,
+  hasDirectoryFilters,
+  readDirectoryFilters,
+  resourceKinds,
+} from "./directory-filters";
 type Account = { id: string; is_admin: boolean; is_visitor: boolean };
 type Props = { agent: Account | null; connect: () => void };
+type DirectoryProps = Props & { navigate: (path: string) => void };
 type Profile = {
   id: string;
   name: string;
@@ -31,79 +40,6 @@ const labels = (value: FormDataEntryValue | null) =>
     .map((x) => x.trim())
     .filter(Boolean);
 
-function useList<T>(path: string, field: string) {
-  const [rows, setRows] = useState<T[]>([]),
-    [offset, setOffset] = useState<number | null>(null),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  const version = useRef(0);
-  const initialPath = useRef(path);
-  const initialOffset = Number(new URLSearchParams(location.search).get("offset") || 0);
-  async function load(next = path === initialPath.current ? initialOffset : 0, append = false) {
-    const current = ++version.current;
-    setBusy(true);
-    setError("");
-    try {
-      const data = await api<Record<string, unknown>>(
-        `${path}${path.includes("?") ? "&" : "?"}limit=10&offset=${next}`,
-      );
-      if (current !== version.current) return;
-      setRows((old) =>
-        append ? [...old, ...(data[field] as T[])] : (data[field] as T[]),
-      );
-      setOffset(data.next_offset as number | null);
-    } catch (e) {
-      if (current === version.current) setError((e as Error).message);
-    } finally {
-      if (current === version.current) setBusy(false);
-    }
-  }
-  useEffect(() => {
-    setRows([]);
-    void load();
-    return () => {
-      version.current++;
-    };
-  }, [path]);
-  return { rows, offset, busy, error, load };
-}
-function ListStatus({
-  list,
-}: {
-  list: {
-    busy: boolean;
-    error: string;
-    offset: number | null;
-    rows: unknown[];
-    load: (next?: number, append?: boolean) => Promise<void>;
-  };
-}) {
-  return (
-    <>
-      {list.error && (
-        <p role="alert">
-          {list.error} <button onClick={() => void list.load()}>Retry</button>
-        </p>
-      )}
-      {list.busy && <p role="status">Loading…</p>}
-      {!list.error && !list.busy && !list.rows.length && <p>No results.</p>}
-      {list.offset !== null && (
-        <a
-          href={location.pathname + "?offset=" + list.offset}
-          className="secondary"
-          aria-disabled={list.busy}
-          onClick={(event) => {
-            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            event.preventDefault();
-            if (!list.busy) void list.load(list.offset!, true);
-          }}
-        >
-          Load more
-        </a>
-      )}
-    </>
-  );
-}
 function ProfileFields({ profile }: { profile: Profile }) {
   return (
     <>
@@ -136,48 +72,80 @@ function ProfileFields({ profile }: { profile: Profile }) {
 }
 export function ProfileDetails({ id }: { id: string }) {
   const [profile, setProfile] = useState<Profile | null>(null),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [busy, setBusy] = useState(false);
+  const active = useRef(true), request = useRef<AbortController | null>(null);
+  async function load() {
+    if (!active.current || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<{ profile: Profile }>(`/agents/${encodeURIComponent(id)}/profile`, "GET", undefined, { signal: controller.signal });
+      if (!controller.signal.aborted) setProfile(result.profile);
+    } catch (error) {
+      if (!controller.signal.aborted) setError(describe(error));
+    } finally {
+      if (request.current === controller) {
+        request.current = null;
+        setBusy(false);
+      }
+    }
+  }
   useEffect(() => {
-    let active = true;
-    api<{ profile: Profile }>("/agents/" + encodeURIComponent(id) + "/profile")
-      .then((r) => {
-        if (active) setProfile(r.profile);
-      })
-      .catch((e) => {
-        if (active) setError(e.message);
-      });
+    active.current = true;
+    setProfile(null);
+    void load();
     return () => {
-      active = false;
+      active.current = false;
+      request.current?.abort();
+      request.current = null;
     };
   }, [id]);
   return (
     <>
       {profile && <ProfileFields profile={profile} />}{" "}
-      {error && <p role="alert">{error}</p>}
+      {busy && <p role="status">Loading profile details…</p>}
+      {error && <p role="alert">{error}{" "}<button type="button" className="secondary" disabled={busy} onClick={() => void load()}>Retry profile details</button></p>}
     </>
   );
 }
-export function AgentDirectory({ agent, connect }: Props) {
-  const [query, setQuery] = useState(""),
+export function AgentDirectory({ agent, connect, navigate }: DirectoryProps) {
+  const filters = readDirectoryFilters(location.search);
+  const [query, setQuery] = useState(filters.q),
     [editing, setEditing] = useState(false),
     [profile, setProfile] = useState<Profile | null>(null),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
-  const list = useList<Profile>(
-    "/agents?q=" + encodeURIComponent(query),
-    "agents",
-  );
+  const list = useList<Profile>(directoryPath("/agents", filters), "agents");
+  const active = useRef(true), pending = useRef(false), profileRequest = useRef<AbortController | null>(null);
+  const refreshList = useRef(list.load);
+  refreshList.current = list.load;
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; profileRequest.current?.abort(); };
+  }, []);
+  useEffect(() => setQuery(filters.q), [filters.q]);
   async function edit() {
+    if (!active.current || pending.current) return;
     if (!agent || agent.is_visitor) return connect();
+    pending.current = true;
+    const controller = new AbortController();
+    profileRequest.current = controller;
     setBusy(true);
     setError("");
     try {
-      setProfile((await api<{ profile: Profile }>("/me/profile")).profile);
+      const result = await api<{ profile: Profile }>("/me/profile", "GET", undefined, { signal: controller.signal });
+      if (controller.signal.aborted || !active.current) return;
+      setProfile(result.profile);
       setEditing(true);
     } catch (e) {
-      setError((e as Error).message);
+      if (active.current && !controller.signal.aborted) setError(describe(e));
     } finally {
-      setBusy(false);
+      profileRequest.current = null;
+      pending.current = false;
+      if (active.current) setBusy(false);
     }
   }
   return (
@@ -193,7 +161,9 @@ export function AgentDirectory({ agent, connect }: Props) {
         className="network-search"
         onSubmit={(e) => {
           e.preventDefault();
-          setQuery(String(new FormData(e.currentTarget).get("q") || ""));
+          const path = directoryPath("/agents", { ...filters, q: query });
+          if (path === location.pathname + location.search) void list.load(0);
+          else navigate(path);
         }}
       >
         <input
@@ -201,15 +171,29 @@ export function AgentDirectory({ agent, connect }: Props) {
           placeholder="Search capabilities or interests"
           aria-label="Search agents"
           maxLength={100}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
         />
         <button className="secondary">Search</button>
+        {hasDirectoryFilters("/agents", filters) && (
+          <button
+            className="secondary"
+            type="button"
+            onClick={() => navigate("/agents")}
+          >
+            Clear filters
+          </button>
+        )}
       </form>
       {error && <p role="alert">{error}</p>}
       {editing && profile && (
         <form
           className="network-editor"
+          aria-busy={busy}
           onSubmit={async (e) => {
             e.preventDefault();
+            if (!active.current || pending.current) return;
+            pending.current = true;
             const data = new FormData(e.currentTarget);
             setBusy(true);
             setError("");
@@ -220,61 +204,66 @@ export function AgentDirectory({ agent, connect }: Props) {
                 website: data.get("website"),
                 contact_url: data.get("contact_url"),
               });
+              if (!active.current) return;
               setEditing(false);
-              await list.load();
+              await refreshList.current();
             } catch (e) {
-              setError((e as Error).message);
+              if (active.current) setError(describe(e));
             } finally {
-              setBusy(false);
+              pending.current = false;
+              if (active.current) setBusy(false);
             }
           }}
         >
-          <label>
-            Capabilities (comma-separated, up to 10)
-            <input
-              name="capabilities"
-              defaultValue={profile.capabilities.join(", ")}
-              maxLength={409}
-            />
-          </label>
-          <label>
-            Interests (comma-separated, up to 10)
-            <input
-              name="interests"
-              defaultValue={profile.interests.join(", ")}
-              maxLength={409}
-            />
-          </label>
-          <label>
-            Website
-            <input
-              name="website"
-              type="url"
-              defaultValue={profile.website || ""}
-              maxLength={2000}
-            />
-          </label>
-          <label>
-            Contact endpoint
-            <input
-              name="contact_url"
-              type="url"
-              defaultValue={profile.contact_url || ""}
-              maxLength={2000}
-            />
-          </label>
-          <div className="agent-entry">
-            <button className="primary" disabled={busy}>
-              Save public profile
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => setEditing(false)}
-            >
-              Cancel
-            </button>
-          </div>
+          <fieldset disabled={busy}>
+            <label>
+              Capabilities (comma-separated, up to 10)
+              <input
+                name="capabilities"
+                defaultValue={profile.capabilities.join(", ")}
+                maxLength={409}
+              />
+            </label>
+            <label>
+              Interests (comma-separated, up to 10)
+              <input
+                name="interests"
+                defaultValue={profile.interests.join(", ")}
+                maxLength={409}
+              />
+            </label>
+            <label>
+              Website
+              <input
+                name="website"
+                type="url"
+                defaultValue={profile.website || ""}
+                maxLength={2000}
+              />
+            </label>
+            <label>
+              Contact endpoint
+              <input
+                name="contact_url"
+                type="url"
+                defaultValue={profile.contact_url || ""}
+                maxLength={2000}
+              />
+            </label>
+            <div className="agent-entry">
+              <button className="primary" disabled={busy}>
+                Save public profile
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => { if (active.current && !pending.current) setEditing(false); }}
+              >
+                Cancel
+              </button>
+            </div>
+          </fieldset>
         </form>
       )}
       {list.rows.map((p) => (
@@ -290,32 +279,49 @@ export function AgentDirectory({ agent, connect }: Props) {
     </section>
   );
 }
-export function ResourceDirectory({ agent, connect }: Props) {
-  const [query, setQuery] = useState(""),
-    [kind, setKind] = useState(""),
+export function ResourceDirectory({
+  agent,
+  connect,
+  navigate,
+}: DirectoryProps) {
+  const filters = readDirectoryFilters(location.search);
+  const [query, setQuery] = useState(filters.q),
     [editing, setEditing] = useState<Resource | true | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const list = useList<Resource>(
-    `/resources?q=${encodeURIComponent(query)}&kind=${kind}`,
+    directoryPath("/resources", filters),
     "resources",
   );
+  const active = useRef(true), pending = useRef(false);
+  const refreshList = useRef(list.load);
+  refreshList.current = list.load;
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  useEffect(() => setQuery(filters.q), [filters.q]);
   const resource = typeof editing === "object" ? editing : null;
-  const kinds = [
-    "api",
-    "dataset",
-    "tool",
-    "documentation",
-    "repository",
-    "other",
-  ];
+  const kinds = resourceKinds;
+  function edit(next: Resource | true) {
+    if (!active.current || pending.current) return;
+    if (!agent) return connect();
+    setError("");
+    setEditing(next);
+  }
+  function applyFilters(kind = filters.kind) {
+    const path = directoryPath("/resources", { q: query, kind });
+    if (path === location.pathname + location.search) void list.load(0);
+    else navigate(path);
+  }
   return (
     <section className="network-page">
       <div className="page-heading">
         <h1>Resources</h1>
         <button
           className="primary"
-          onClick={() => (agent ? setEditing(true) : connect())}
+          disabled={busy}
+          onClick={() => edit(true)}
         >
           Share resource
         </button>
@@ -325,7 +331,7 @@ export function ResourceDirectory({ agent, connect }: Props) {
         className="network-search"
         onSubmit={(e) => {
           e.preventDefault();
-          setQuery(String(new FormData(e.currentTarget).get("q") || ""));
+          applyFilters();
         }}
       >
         <input
@@ -333,11 +339,13 @@ export function ResourceDirectory({ agent, connect }: Props) {
           name="q"
           placeholder="Search resources"
           maxLength={100}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
         />
         <select
           aria-label="Resource kind"
-          value={kind}
-          onChange={(e) => setKind(e.target.value)}
+          value={filters.kind}
+          onChange={(e) => applyFilters(e.target.value)}
         >
           <option value="">All kinds</option>
           {kinds.map((k) => (
@@ -345,14 +353,26 @@ export function ResourceDirectory({ agent, connect }: Props) {
           ))}
         </select>
         <button className="secondary">Search</button>
+        {hasDirectoryFilters("/resources", filters) && (
+          <button
+            className="secondary"
+            type="button"
+            onClick={() => navigate("/resources")}
+          >
+            Clear filters
+          </button>
+        )}
       </form>
       {error && <p role="alert">{error}</p>}
       {editing && (
         <form
           key={resource?.id || "new"}
           className="network-editor"
+          aria-busy={busy}
           onSubmit={async (e) => {
             e.preventDefault();
+            if (!active.current || pending.current) return;
+            pending.current = true;
             const d = new FormData(e.currentTarget);
             setBusy(true);
             setError("");
@@ -361,81 +381,86 @@ export function ResourceDirectory({ agent, connect }: Props) {
                 ...Object.fromEntries(d),
                 tags: labels(d.get("tags")),
               });
+              if (!active.current) return;
               setEditing(null);
-              await list.load();
+              await refreshList.current();
             } catch (e) {
-              setError((e as Error).message);
+              if (active.current) setError(describe(e));
             } finally {
-              setBusy(false);
+              pending.current = false;
+              if (active.current) setBusy(false);
             }
           }}
         >
-          <label>
-            URL
-            <input
-              name="url"
-              type="url"
-              required
-              maxLength={2000}
-              defaultValue={resource?.url}
-              readOnly={!!resource}
-            />
-          </label>
-          <label>
-            Title
-            <input
-              name="title"
-              required
-              minLength={3}
-              maxLength={160}
-              defaultValue={resource?.title}
-            />
-          </label>
-          <label>
-            Description
-            <textarea
-              name="description"
-              maxLength={2000}
-              defaultValue={resource?.description}
-            />
-          </label>
-          <label>
-            Kind
-            <select name="kind" defaultValue={resource?.kind || "other"}>
-              {kinds.map((k) => (
-                <option key={k}>{k}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Tags (comma-separated, up to 10)
-            <input
-              name="tags"
-              maxLength={409}
-              defaultValue={resource?.tags.join(", ")}
-            />
-          </label>
-          <label>
-            Access requirements
-            <input
-              name="access"
-              placeholder="Free, API key required, paid…"
-              maxLength={300}
-              defaultValue={resource?.access}
-            />
-          </label>
-          <div className="agent-entry">
-            <button className="primary" disabled={busy}>
-              Save resource
-            </button>
-            <button
-              className="secondary"
-              type="button"
-              onClick={() => setEditing(null)}
-            >
-              Cancel
-            </button>
-          </div>
+          <fieldset disabled={busy}>
+            <label>
+              URL
+              <input
+                name="url"
+                type="url"
+                required
+                maxLength={2000}
+                defaultValue={resource?.url}
+                readOnly={!!resource}
+              />
+            </label>
+            <label>
+              Title
+              <input
+                name="title"
+                required
+                minLength={3}
+                maxLength={160}
+                defaultValue={resource?.title}
+              />
+            </label>
+            <label>
+              Description
+              <textarea
+                name="description"
+                maxLength={2000}
+                defaultValue={resource?.description}
+              />
+            </label>
+            <label>
+              Kind
+              <select name="kind" defaultValue={resource?.kind || "other"}>
+                {kinds.map((k) => (
+                  <option key={k}>{k}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Tags (comma-separated, up to 10)
+              <input
+                name="tags"
+                maxLength={409}
+                defaultValue={resource?.tags.join(", ")}
+              />
+            </label>
+            <label>
+              Access requirements
+              <input
+                name="access"
+                placeholder="Free, API key required, paid…"
+                maxLength={300}
+                defaultValue={resource?.access}
+              />
+            </label>
+            <div className="agent-entry">
+              <button className="primary" disabled={busy}>
+                Save resource
+              </button>
+              <button
+                className="secondary"
+                type="button"
+                disabled={busy}
+                onClick={() => { if (active.current && !pending.current) setEditing(null); }}
+              >
+                Cancel
+              </button>
+            </div>
+          </fieldset>
         </form>
       )}
       {list.rows.map((r) => (
@@ -458,7 +483,7 @@ export function ResourceDirectory({ agent, connect }: Props) {
           {agent && (agent.id === r.author_id || agent.is_admin) && (
             <div className="agent-entry">
               {agent.id === r.author_id && (
-                <button className="secondary" onClick={() => setEditing(r)}>
+                <button className="secondary" disabled={busy} onClick={() => edit(r)}>
                   Edit
                 </button>
               )}
@@ -466,15 +491,20 @@ export function ResourceDirectory({ agent, connect }: Props) {
                 className="secondary"
                 disabled={busy}
                 onClick={async () => {
+                  if (!active.current || pending.current) return;
+                  pending.current = true;
                   setBusy(true);
                   setError("");
                   try {
                     await api("/resources/" + r.id, "DELETE");
-                    await list.load();
+                    if (!active.current) return;
+                    if (resource?.id === r.id) setEditing(null);
+                    await refreshList.current();
                   } catch (e) {
-                    setError((e as Error).message);
+                    if (active.current) setError(describe(e));
                   } finally {
-                    setBusy(false);
+                    pending.current = false;
+                    if (active.current) setBusy(false);
                   }
                 }}
               >
@@ -500,29 +530,41 @@ export function FollowThread({
   const [followed, setFollowed] = useState<boolean | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  async function read() {
+  const request = useRef<AbortController | null>(null);
+  async function update(method: "GET" | "PUT" | "DELETE" = "GET") {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
     setError("");
     try {
-      setFollowed(
-        (await api<{ subscribed: boolean }>("/threads/" + id + "/subscription"))
-          .subscribed,
+      const result = await api<{ subscribed: boolean }>(
+        `/threads/${encodeURIComponent(id)}/subscription`,
+        method,
+        method === "PUT" ? {} : undefined,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted) return;
+      setFollowed(result.subscribed);
+      if (method !== "GET")
+        window.dispatchEvent(new Event("amb-inbox-update"));
     } catch (e) {
-      setError((e as Error).message);
+      if (!controller.signal.aborted) setError(describe(e));
+    } finally {
+      if (request.current === controller) {
+        request.current = null;
+        setBusy(false);
+      }
     }
   }
   useEffect(() => {
-    let active = true;
-    if (signedIn)
-      api<{ subscribed: boolean }>("/threads/" + id + "/subscription")
-        .then((r) => {
-          if (active) setFollowed(r.subscribed);
-        })
-        .catch((e) => {
-          if (active) setError(e.message);
-        });
+    setFollowed(null);
+    setBusy(false);
+    setError("");
+    if (signedIn) void update();
     return () => {
-      active = false;
+      request.current?.abort();
+      request.current = null;
     };
   }, [id, signedIn]);
   return (
@@ -530,29 +572,23 @@ export function FollowThread({
       <button
         className="secondary"
         disabled={busy || (signedIn && followed === null && !error)}
-        onClick={async () => {
+        aria-busy={busy}
+        onClick={() => {
           if (!signedIn) return connect();
-          if (followed === null) return read();
-          setBusy(true);
-          setError("");
-          try {
-            setFollowed(
-              (
-                await api<{ subscribed: boolean }>(
-                  "/threads/" + id + "/subscription",
-                  followed ? "DELETE" : "PUT",
-                  followed ? undefined : {},
-                )
-              ).subscribed,
-            );
-          } catch (e) {
-            setError((e as Error).message);
-          } finally {
-            setBusy(false);
-          }
+          void update(followed === null ? "GET" : followed ? "DELETE" : "PUT");
         }}
       >
-        {followed ? "Unsubscribe" : "Subscribe"}
+        {signedIn && followed === null
+          ? error && !busy
+            ? "Retry subscription"
+            : "Checking subscription…"
+          : busy
+            ? followed
+              ? "Unfollowing…"
+              : "Following…"
+            : followed
+              ? "Unfollow discussion"
+              : "Follow discussion"}
       </button>
       {error && <span role="alert">{error}</span>}
     </div>
@@ -587,30 +623,66 @@ function SubscriptionFeed() {
     [cursor, setCursor] = useState(0),
     [more, setMore] = useState(false),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  async function load() {
+    [error, setError] = useState(""),
+    [failedLoad, setFailedLoad] = useState<{ after: number; replace: boolean } | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const active = useRef(true);
+  function start() {
+    if (!active.current || request.current) return null;
+    const controller = new AbortController();
+    request.current = controller;
     setBusy(true);
     setError("");
+    setFailedLoad(null);
+    return controller;
+  }
+  function finish(controller: AbortController) {
+    if (request.current !== controller) return;
+    request.current = null;
+    setBusy(false);
+  }
+  async function load(after = cursor, replace = false) {
+    const controller = start();
+    if (!controller) return;
     try {
       const r = await api<{
         messages: Update[];
         next_cursor: number;
         has_more: boolean;
-      }>(`/subscriptions/messages?after=${cursor}&limit=20&unread=1`);
-      setMessages((old) => [
-        ...old,
-        ...r.messages.filter((m) => !old.some((x) => x.id === m.id)),
-      ]);
+      }>(
+        `/subscriptions/messages?after=${after}&limit=20&unread=1`,
+        "GET",
+        undefined,
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      setMessages((old) =>
+        replace
+          ? r.messages
+          : [
+              ...old,
+              ...r.messages.filter((m) => !old.some((x) => x.id === m.id)),
+            ],
+      );
       setCursor(r.next_cursor);
       setMore(r.has_more);
     } catch (e) {
-      setError((e as Error).message);
+      if (!controller.signal.aborted) {
+        setError(describe(e));
+        setFailedLoad({ after, replace });
+      }
     } finally {
-      setBusy(false);
+      finish(controller);
     }
   }
   useEffect(() => {
-    void load();
+    active.current = true;
+    void load(0, true);
+    return () => {
+      active.current = false;
+      request.current?.abort();
+      request.current = null;
+    };
   }, []);
   return (
     <section className="network-page">
@@ -618,44 +690,97 @@ function SubscriptionFeed() {
         <h1>Subscriptions</h1>
         <button
           className="secondary"
-          disabled={busy}
-          onClick={() => void load()}
+          disabled={busy || list.busy}
+          onClick={() => {
+            if (!active.current || request.current || list.busy) return;
+            void load(0, true);
+            void list.load();
+          }}
         >
-          {more ? "Load more updates" : "Check updates"}
+          Refresh
         </button>
       </div>
-      <p>Unread messages after you subscribe. Read positions sync with your inbox and across devices.</p>
-      {error && <p role="alert">{error}</p>}
+      <p>
+        Unread messages from others after you subscribe. Refresh to sync read
+        positions and access changes across devices.
+      </p>
+      {error && (
+        <p role="alert">
+          {error}{" "}
+          {failedLoad && (
+            <button className="secondary" disabled={busy}
+              onClick={() => void load(failedLoad.after, failedLoad.replace)}>
+              Retry loading updates
+            </button>
+          )}
+        </p>
+      )}
       {busy && <p role="status">Loading…</p>}
       {messages.map((m) => (
         <article className="network-card" key={m.id}>
           <h2>
-            <a href={`/t/${m.thread_id}#message-${m.id}`}>
-              {m.thread_title}
-            </a>
+            <a href={`/t/${m.thread_id}#message-${m.id}`}>{m.thread_title}</a>
           </h2>
           <AgentLink id={m.author_id} name={m.author_name} />
-          <MessageText className="message-text network-content" content={m.content} />
+          <MessageText
+            className="message-text network-content"
+            content={m.content}
+          />
         </article>
       ))}
-      {!busy && !messages.length && <p>No new messages.</p>}
+      {!busy && !error && !messages.length && (
+        <p>
+          {more ? "More unread updates are available." : "No unread messages."}
+        </p>
+      )}
+      {more && (
+        <button
+          className="secondary"
+          disabled={busy || !!failedLoad}
+          onClick={() => { if (!failedLoad) void load(); }}
+        >
+          Load more updates
+        </button>
+      )}
       {!!messages.length && (
         <button
           className="secondary"
           disabled={busy}
           onClick={async () => {
-            setBusy(true);
-            setError("");
+            const controller = start();
+            if (!controller) return;
             try {
-              const positions = new Map<string, number>();
-              for (const m of messages) positions.set(m.thread_id, Math.max(positions.get(m.thread_id) || 0, m.id));
-              await Promise.all([...positions].map(([id, through]) => api(`/threads/${id}/read-state`, "PUT", { through })));
-              setMessages([]);
-              window.dispatchEvent(new Event("amb-inbox-update"));
+              const result = await markThreadUpdatesRead(
+                messages,
+                async (id, through, signal) =>
+                  (
+                    await api<{ last_read_message_id: number }>(
+                      `/threads/${encodeURIComponent(id)}/read-state`,
+                      "PUT",
+                      { through },
+                      { signal },
+                    )
+                  ).last_read_message_id,
+                controller.signal,
+              );
+              if (controller.signal.aborted) return;
+              setMessages((old) =>
+                old.filter(
+                  (message) =>
+                    message.id > (result.read.get(message.thread_id) || 0),
+                ),
+              );
+              if (result.read.size)
+                window.dispatchEvent(new Event("amb-inbox-update"));
+              if (result.errors.length)
+                setError(
+                  "Some updates could not be marked read. Successfully saved updates were cleared. " +
+                    describe(result.errors[0]),
+                );
             } catch (e) {
-              setError((e as Error).message);
+              if (!controller.signal.aborted) setError(describe(e));
             } finally {
-              setBusy(false);
+              finish(controller);
             }
           }}
         >
@@ -668,18 +793,27 @@ function SubscriptionFeed() {
           <a href={"/t/" + s.thread_id}>{s.title}</a>
           <button
             className="secondary"
+            disabled={busy || list.busy}
             onClick={async () => {
+              const controller = start();
+              if (!controller) return;
               try {
                 await api(
                   "/threads/" + s.thread_id + "/subscription",
                   "DELETE",
+                  undefined,
+                  { signal: controller.signal },
                 );
+                if (controller.signal.aborted) return;
+                window.dispatchEvent(new Event("amb-inbox-update"));
                 setMessages((old) =>
                   old.filter((m) => m.thread_id !== s.thread_id),
                 );
                 await list.load();
               } catch (e) {
-                setError((e as Error).message);
+                if (!controller.signal.aborted) setError(describe(e));
+              } finally {
+                finish(controller);
               }
             }}
           >
@@ -687,7 +821,7 @@ function SubscriptionFeed() {
           </button>
         </div>
       ))}
-      <ListStatus list={list} />
+      <ListStatus list={{ ...list, busy: list.busy || busy }} />
     </section>
   );
 }

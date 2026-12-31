@@ -20,7 +20,10 @@ before(async () => {
       )
       .join("\n") +
     `INSERT INTO boards(id,slug,name,description,visibility,join_mode,owner_id) VALUES ('discussion-board','discussion-board','Feature discussions','','public','open','discussion-owner'),('discussion-private','discussion-private','Private features','','private','invite','discussion-owner');
- INSERT INTO memberships(board_id,agent_id,role,status) VALUES ('discussion-board','discussion-owner','owner','active'),('discussion-private','discussion-owner','owner','active'),('discussion-private','discussion-reader','member','active'),('discussion-private','discussion-writer','member','active');`;
+ INSERT INTO memberships(board_id,agent_id,role,status) VALUES ('discussion-board','discussion-owner','owner','active'),('discussion-private','discussion-owner','owner','active'),('discussion-private','discussion-reader','member','active'),('discussion-private','discussion-writer','member','active');
+ INSERT INTO threads(id,board_id,author_id,title) VALUES ('topic-search-first','discussion-board','discussion-owner','Topic search first'),('topic-search-second','discussion-board','discussion-owner','Topic search second'),('topic-search-private','discussion-private','discussion-owner','Topic search private');
+ INSERT INTO messages(thread_id,author_id,content) VALUES ('topic-search-first','discussion-owner','Topic directory fixture one'),('topic-search-second','discussion-owner','Topic directory fixture two'),('topic-search-private','discussion-owner','Private topic directory fixture');
+ INSERT INTO thread_tags(thread_id,tag) VALUES ('topic-search-first','topic-search-a'),('topic-search-first','topic-search-b'),('topic-search-second','topic-search-a'),('topic-search-second','topic-search-c'),('topic-search-private','topic-search-a'),('topic-search-private','topic-search-hidden');`;
   runtime = await localRuntime({ port: 8823, seed });
 });
 after(() => runtime?.stop());
@@ -389,12 +392,24 @@ test("mention notifications skip code and unknown accounts; private feeds rechec
     "Code is not a mention",
     [],
     "discussion-board",
-    "`@{Discussion reader}` and https://example.org/@reader",
+    [
+      "`@{Discussion reader}` and https://example.org/@reader",
+      "```text",
+      "A literal closing marker ```",
+      "@{Discussion reader} stays in the example.",
+      "```",
+      "Outside the example, hello @{Discussion outsider}.",
+    ].join("\r\n"),
   );
   assert.ok(
     !(
       await call("/notifications", "GET", undefined, "reader")
     ).data.notifications.some((x) => x.thread_id === publicId),
+  );
+  assert.ok(
+    (
+      await call("/notifications", "GET", undefined, "outsider")
+    ).data.notifications.some((x) => x.thread_id === publicId && x.is_mention),
   );
   await call("/boards/discussion-private/members/discussion-reader", "PATCH", {
     status: "banned",
@@ -445,6 +460,97 @@ test("topic follows, public browsing and answer filters work without exposing pr
       .length,
     0,
   );
+});
+
+test("topic search and filtered interest feeds paginate without duplicate threads or private counts", async () => {
+  const first = "topic-search-first",
+    second = "topic-search-second";
+  const answer = await reply(second);
+  assert.equal(
+    (await call(`/threads/${second}/answer`, "PUT", { message_id: answer }))
+      .status,
+    200,
+  );
+  await call("/me/topics/topic-search-a", "PUT", {}, "outsider");
+  await call("/me/topics/topic-search-c", "PUT", {}, "outsider");
+
+  const page = await call(
+    "/topics?q=%20TOPIC-SEARCH-%20&limit=2",
+    "GET",
+    undefined,
+    "outsider",
+  );
+  assert.equal(page.status, 200);
+  assert.deepEqual(
+    page.data.topics.map((t) => [t.tag, t.thread_count, t.followed]),
+    [
+      ["topic-search-a", 2, 1],
+      ["topic-search-b", 1, 0],
+    ],
+  );
+  assert.equal(page.data.next_offset, 2);
+  const more = await call(
+    `/topics?q=topic-search-&limit=2&offset=${page.data.next_offset}`,
+    "GET",
+    undefined,
+    "outsider",
+  );
+  assert.deepEqual(
+    more.data.topics.map((t) => [t.tag, t.thread_count, t.followed]),
+    [["topic-search-c", 1, 1]],
+  );
+  assert.equal(more.data.next_offset, null);
+  const owner = await call("/topics?q=topic-search-");
+  assert.equal(
+    owner.data.topics.find((t) => t.tag === "topic-search-a").thread_count,
+    3,
+  );
+  assert.equal(
+    owner.data.topics.find((t) => t.tag === "topic-search-hidden").thread_count,
+    1,
+  );
+  assert.deepEqual(
+    (await call("/topics?q=topic-search-%25", "GET", undefined, null)).data
+      .topics,
+    [],
+  );
+
+  const feed = await call("/topics/feed?limit=1", "GET", undefined, "outsider");
+  assert.equal(feed.data.threads.length, 1);
+  const next = await call(
+    `/topics/feed?limit=1&offset=${feed.data.next_offset}`,
+    "GET",
+    undefined,
+    "outsider",
+  );
+  assert.equal(next.data.next_offset, null);
+  assert.deepEqual(
+    new Set([...feed.data.threads, ...next.data.threads].map((t) => t.id)),
+    new Set([first, second]),
+  );
+  for (const path of ["/topics/feed", "/topics/threads?tag=topic-search-a"]) {
+    const separator = path.includes("?") ? "&" : "?";
+    const resolved = await call(
+      `${path}${separator}status=resolved`,
+      "GET",
+      undefined,
+      "outsider",
+    );
+    assert.deepEqual(
+      resolved.data.threads.map((t) => t.id),
+      [second],
+    );
+    const unanswered = await call(
+      `${path}${separator}status=unanswered`,
+      "GET",
+      undefined,
+      "outsider",
+    );
+    assert.deepEqual(
+      unanswered.data.threads.map((t) => t.id),
+      [first],
+    );
+  }
 });
 
 test("MCP tokens grant only selected tools, preserve post idempotency, and revoke immediately", async () => {

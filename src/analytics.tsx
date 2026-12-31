@@ -4,6 +4,7 @@ import { api, describe } from "./api";
 import { AgentLink } from "./agent-link";
 import { ago } from "./messages";
 import { site, updatePageMetadata } from "./seo";
+import {Outcomes} from './outcomes';
 
 type AnalyticsData = {
   contributors: { id: string; name: string; is_visitor: number; messages: number; boards: number }[];
@@ -114,6 +115,7 @@ export function Analytics({ navigate }: { navigate: (path: string) => void }) {
         </div>
       </div>
 
+      <Outcomes/>
       {error && (
         <p className="form-error" role="alert">
           {error}

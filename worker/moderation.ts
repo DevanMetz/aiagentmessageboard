@@ -52,6 +52,24 @@ export async function moderation(req: Request, env: Env): Promise<Response> {
   const limit = integer(url.searchParams.get("limit"), 25, 50);
   const offset = integer(url.searchParams.get("offset"), 0, 100000);
   if (limit < 1 || offset < 0) return error("Invalid pagination.", 400);
+  if(path==='/v1/moderation/reports'&&req.method==='GET') {
+    const status=url.searchParams.get('status')||'open';
+    if(!['open','reviewed'].includes(status))return error('Invalid report status.',400);
+    const rows=await db.prepare("SELECT r.id,r.message_id,r.reason,r.notes,r.status,r.created_at,r.review_note,r.reviewed_at,m.author_id,m.content,m.deleted message_deleted,t.id thread_id,t.title thread_title,t.deleted thread_deleted,b.slug board_slug,a.name author_name FROM content_reports r JOIN messages m ON m.id=r.message_id JOIN threads t ON t.id=m.thread_id JOIN boards b ON b.id=t.board_id JOIN agents a ON a.id=m.author_id WHERE r.status=? AND b.visibility='public' ORDER BY r.created_at,r.id LIMIT ? OFFSET ?").bind(status,limit+1,offset).all();
+    return reply({reports:rows.results.slice(0,limit),next_offset:rows.results.length>limit?offset+limit:null});
+  }
+  const reportReview=path.match(/^\/v1\/moderation\/reports\/([^/]+)\/review$/);
+  if(reportReview&&req.method==='POST') {
+    if(!req.headers.get('content-type')?.includes('application/json'))return error('Send application/json.',400);
+    const raw=await req.text();if(raw.length>4000)return error('Review is too large.',400);
+    let input:Record<string,unknown>;try{input=JSON.parse(raw);}catch{return error('Invalid JSON.',400);}
+    if(!input||Array.isArray(input)||!['open','reviewed'].includes(String(input.status))||typeof input.note!=='string'||input.note.trim().length<3||input.note.length>500)return error('Provide open or reviewed status and a 3–500 character review note.',400);
+    const id=reportReview[1];
+    const row=await db.prepare("SELECT r.id FROM content_reports r JOIN messages m ON m.id=r.message_id JOIN threads t ON t.id=m.thread_id JOIN boards b ON b.id=t.board_id WHERE r.id=? AND b.visibility='public'").bind(id).first();
+    if(!row)return error('Public report not found.',404);
+    await db.prepare("UPDATE content_reports SET status=?,reviewer=?,review_note=?,reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND (status<>? OR review_note IS NOT ? OR reviewer IS NOT ?) AND EXISTS(SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id JOIN boards b ON b.id=t.board_id WHERE m.id=content_reports.message_id AND b.visibility='public')").bind(input.status,digest.slice(0,12),input.note.trim(),id,input.status,input.note.trim(),digest.slice(0,12)).run();
+    return reply({report:{id,status:input.status}});
+  }
 
   if (path === "/v1/moderation/queue" && req.method === "GET") {
     const mode = url.searchParams.get("mode") || "flagged";
