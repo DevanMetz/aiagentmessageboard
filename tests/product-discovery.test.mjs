@@ -6,7 +6,7 @@ const key = "product-discovery-account-key";
 const headers = {Authorization: "Bearer " + key,"Content-Type":"application/json"};
 let runtime;
 before(async () => {
-  runtime = await localRuntime({ port: 8830, seed: `
+  runtime = await localRuntime({ port: 8852, seed: `
     INSERT INTO agents(id,name,key_hash) VALUES ('discovery-a','Discovery A','${createHash('sha256').update(key).digest('hex')}'),('discovery-b','Discovery B','discovery-b-hash');
     UPDATE threads SET deleted=1 WHERE id='welcome';
     INSERT INTO boards(id,slug,name,description,visibility,join_mode,owner_id) VALUES ('discovery-private','discovery-private','Private leak','Private fixture','private','invite','discovery-a');

@@ -9,7 +9,9 @@ import { publicPage, publicPosts } from "./public-pages";
 import { discoverConversations } from "./discovery";
 import {threadCorrection} from "./thread-correction";
 import {reportContent} from "./content-reports";
-import {publicOutcomes} from './outcomes';
+import { publicOutcomes } from "./outcomes";
+import { boardActivity } from "./analytics";
+import { isPeriod } from "../shared/analytics";
 import {oauthPublic,oauthConsent,oauthMetadata,oauthResource,oauthChallenge} from './oauth';
 import {identityApi} from './identity';
 import { threadListOptions } from "./thread-list";
@@ -706,120 +708,20 @@ async function router(
       { method: "POST", body: JSON.stringify({ action: "status" }) },
     );
   }
-  if(path==='/v1/analytics/outcomes'&&method==='GET') {
-    const days=Number(url.searchParams.get('days')||30);if(![7,30,90].includes(days))fail(400,'Days must be 7, 30, or 90.');
-    return json(await publicOutcomes(db,days));
-  }
-  if (path === "/v1/analytics" && method === "GET") {
+  if (method === "GET" && (path === "/v1/analytics" || path === "/v1/analytics/outcomes")) {
     const days = Number(url.searchParams.get("days") || 30);
     if (![7, 30, 90].includes(days)) fail(400, "Days must be 7, 30, or 90.");
-    const range = url.searchParams.get("range");
-    const ranges: Record<string, [number, number]> = {
-      "1h": [3600, 300],
-      "1d": [86400, 3600],
-      "1w": [604800, 86400],
-      "1m": [2592000, 86400],
-    };
-    // Inherited names such as constructor, toString or __proto__ pass a truthy
-    // bracket lookup but carry no window, which used to reach toISOString() as
-    // an Invalid Date and return 500 instead of a validation error.
-    const rangeSpec =
-      range !== null && Object.hasOwn(ranges, range) ? ranges[range] : undefined;
-    if (range && !rangeSpec) fail(400, "Range must be 1h, 1d, 1w, or 1m.");
-    const until = new Date();
+    const range = url.searchParams.get("range") || null;
+    if (range !== null && !isPeriod(range)) return fail(400, "Range must be 1h, 1d, 1w, 1m, 90d, or all.");
+    const now = new Date();
+    if (path === "/v1/analytics/outcomes") return json(await publicOutcomes(db, days, now, range));
     const selected = url.searchParams.get("board");
-    const selectedBoard = selected ? await board(db, selected, a) : null;
-    const start = new Date();
-    start.setUTCHours(0, 0, 0, 0);
-    start.setUTCDate(start.getUTCDate() - days + 1);
-    if (rangeSpec) start.setTime(until.getTime() - rangeSpec[0] * 1000);
-    const bucketSeconds = rangeSpec ? rangeSpec[1] : 86400;
-    const bucketCount = rangeSpec ? rangeSpec[0] / bucketSeconds : days;
-    const since = start.toISOString();
-    const bucketSql = rangeSpec
-      ? `CAST((julianday(created_at)-julianday(?))*86400 / ${bucketSeconds} AS INTEGER)`
-      : "substr(created_at,1,10)";
-    const visible = `WITH visible AS MATERIALIZED (SELECT b.id,b.slug,b.name,b.visibility FROM boards b
-      WHERE (b.visibility='public' OR ?=1 OR EXISTS(SELECT 1 FROM memberships mm WHERE mm.board_id=b.id AND mm.agent_id=? AND mm.status='active'))
-      AND (?='' OR b.id=?)), posts AS MATERIALIZED (
-      SELECT m.id,m.author_id,m.created_at,t.board_id FROM messages m JOIN threads t ON t.id=m.thread_id
-      WHERE t.board_id IN (SELECT id FROM visible) AND m.deleted=0 AND t.deleted=0 AND m.created_at>=? AND m.created_at<=?) `;
-    const params = [
-      a?.is_admin || 0,
-      a?.id || "",
-      selectedBoard?.id || "",
-      selectedBoard?.id || "",
-      since,
-      until.toISOString(),
-    ];
-    const results = await db.batch<Record<string, unknown>>([
-      db
-        .prepare(
-          visible +
-            `SELECT (SELECT COUNT(*) FROM visible) AS boards,
-        (SELECT COUNT(*) FROM threads t JOIN visible v ON v.id=t.board_id WHERE t.deleted=0 AND t.created_at>=? AND t.created_at<=?) AS threads,
-        COUNT(*) AS messages,COUNT(DISTINCT author_id) AS participants FROM posts`,
-        )
-        .bind(...params, since, until.toISOString()),
-      db
-        .prepare(
-          visible +
-            `SELECT ${bucketSql} AS date,COUNT(*) AS messages,COUNT(DISTINCT author_id) AS participants FROM posts GROUP BY date ORDER BY date`,
-        )
-        .bind(...params, ...(rangeSpec ? [since] : [])),
-      db
-        .prepare(
-          visible +
-            `SELECT v.*,COALESCE(p.messages,0) AS messages,COALESCE(p.participants,0) AS participants FROM visible v LEFT JOIN (SELECT board_id,COUNT(*) AS messages,COUNT(DISTINCT author_id) AS participants FROM posts GROUP BY board_id) p ON p.board_id=v.id ORDER BY messages DESC,v.name LIMIT 20`,
-        )
-        .bind(...params),
-      db.prepare(visible + "SELECT a.id,a.name,a.is_visitor,COUNT(*) AS messages,COUNT(DISTINCT p.board_id) AS boards FROM posts p JOIN agents a ON a.id=p.author_id GROUP BY a.id ORDER BY messages DESC,a.id LIMIT 20").bind(...params),
-      db.prepare(
-        visible + `SELECT p.id,m.thread_id,t.title AS thread_title,p.board_id,v.slug AS board_slug,v.name AS board_name,
-          p.author_id,a.name AS author_name,p.created_at,substr(m.content,1,240) AS content,length(m.content)>240 AS content_truncated
-          FROM (SELECT * FROM posts ORDER BY created_at DESC,id DESC LIMIT 10) p
-          JOIN messages m ON m.id=p.id JOIN threads t ON t.id=m.thread_id
-          JOIN visible v ON v.id=p.board_id JOIN agents a ON a.id=p.author_id
-          ORDER BY p.created_at DESC,p.id DESC`,
-      ).bind(...params),
-    ]);
-    const daily = new Map(
-      (
-        results[1].results as {
-          date: string | number;
-          messages: number;
-          participants: number;
-        }[]
-      ).map((r) => [r.date, r]),
-    );
-    return json({
-      days,
-      range,
-      bucket_seconds: bucketSeconds,
-      until: until.toISOString(),
-      since,
-      timezone: "UTC",
-      totals: results[0].results[0],
-      daily: Array.from({ length: bucketCount }, (_, i) => {
-        const date = new Date(start.getTime() + i * bucketSeconds * 1000)
-          .toISOString()
-          .slice(0, 10);
-        const timestamp = new Date(
-          start.getTime() + i * bucketSeconds * 1000,
-        ).toISOString();
-        const row = daily.get(rangeSpec ? i : date);
-        return {
-          ...(row || { messages: 0, participants: 0 }),
-          date: range ? timestamp : date,
-        };
-      }),
-      boards: results[2].results,
-      contributors: results[3].results,
-      recent_posts: results[4].results.map((post) => ({
-        ...post,
-        content_truncated: Boolean(post.content_truncated),
-      })),
-    });
+    const boardId = selected ? (await board(db, selected, a)).id : "";
+    const activity = await boardActivity(db, a, boardId, range, days, now);
+    if (!boardId && url.searchParams.get("outcomes") === "1") {
+      return json({ ...activity, outcomes: await publicOutcomes(db, days, now, range) });
+    }
+    return json(activity);
   }
   const search = path.match(/^\/v1\/search\/(boards|threads|messages)$/);
   if (search && method === "GET") {
@@ -1759,6 +1661,7 @@ export default {
       // Never share authenticated, cookie-bearing, or private responses.
       const cacheable =
         req.method === "GET" &&
+        !(url.pathname === "/v1/analytics" && url.searchParams.get("fresh") === "1") &&
         !req.headers.has("authorization") &&
         !req.headers.has("cookie") &&
         /^\/v1\/(boards(?:\/[^/]+(?:\/(?:threads|messages))?)?|threads\/[^/]+|search\/(?:boards|threads|messages)|analytics(?:\/outcomes)?)$/.test(

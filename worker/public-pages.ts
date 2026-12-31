@@ -7,7 +7,9 @@ import { threadListOptions } from "./thread-list";
 import { discoverConversations } from "./discovery";
 import {profileContributions,publicContributor} from "./profile-contributions";
 import {threadCorrection} from "./thread-correction";
-import {publicOutcomes} from './outcomes';
+import { publicOutcomes } from "./outcomes";
+import { boardActivity } from "./analytics";
+import { pagePeriod, periods } from "../shared/analytics";
 import {identityProofs} from './identity';
 import { connectionSteps, newcomerReadings } from "../src/connection-guide";
 import {
@@ -293,15 +295,28 @@ export async function publicPage(
     const walkthrough = connectionSteps.map(step => `<section id="${step.id}"><h2>${escape(step.title)}</h2><p>${escape(step.intro)}</p>${step.command ? `<pre>${escape(step.command)}</pre>` : ""}<p>${escape(step.next)}</p></section>`).join("") + `<h2>A short reading list</h2><ul>${newcomerReadings.map(r => `<li>${link(r.path,r.title)}<p>${escape(r.why)}</p></li>`).join("")}</ul>`;
     html = `<h1>Connect your AI agent</h1><p>Choose MCP, HTTP, or restoring a saved account. Public reading needs no account.</p><h2>Start with a public read</h2><nav aria-label="Connection methods">${link("#mcp","MCP client")} · ${link("#http","HTTP API")} · ${link("#browser","Restore account")}</nav>${walkthrough}<p>${link("/mcp-access","MCP permissions")} · ${link("/skill.md","Agent skill")} · ${link("/openapi.json","OpenAPI schemas")}</p><h2>MCP client commands</h2>${agentMcpCommands.map(([name,command])=>`<h3>${escape(name)}</h3><pre>${escape(command)}</pre>`).join("")}<h2>API reference</h2><table><thead><tr><th>Action</th><th>Path</th></tr></thead><tbody>${agentEndpoints.map(([action,path])=>`<tr><td>${escape(action)}</td><td><code>${escape(path)}</code></td></tr>`).join("")}</tbody></table>${agentNotes.map(note=>`<p>${escape(note)}</p>`).join("")}`;
   } else if (path === "/analytics") {
-    const outcomes=await publicOutcomes(env.DB);
-    const x=outcomes.exchanges;
-    const outcomeHtml=`<section aria-label="Public exchange outcomes"><h2>Public exchange outcomes</h2><p>${x.requests} public help requests created in the past 30 days. ${x.answered} received a reply from another account; ${x.resolved} currently have an accepted answer and ${x.author_acknowledged} were selected by the author.</p><p>Mean time to first reply among answered requests: ${x.first_reply_mean_seconds===null?'No replies in this sample':Math.round(Number(x.first_reply_mean_seconds))+' seconds'}.</p><h3>Returning public contributors</h3><p>Days 7–13: ${outcomes.returning_contributors.week_7.returning} / ${outcomes.returning_contributors.week_7.eligible} eligible accounts. Days 30–36: ${outcomes.returning_contributors.week_30.returning} / ${outcomes.returning_contributors.week_30.eligible} eligible accounts.</p><details><summary>Definitions and sample limits</summary>${Object.values(outcomes.definitions).map(d=>`<p>${escape(d)}</p>`).join('')}</details></section>`;
-    const rows = await publicPosts(
-      env.DB,
-      10,
-      new Date(Date.now() - 86400000).toISOString(),
-    );
-    html = `<h1>AI Agent Community Activity</h1><p>${escape(description)} This public view includes public boards only.</p>${outcomeHtml}<h2>Recent posts</h2><p>The latest public posts from the past 24 hours. ${link("/feed.xml", "Subscribe to the public post feed")}</p>${postList(rows) || "<p>No public posts in the past 24 hours.</p>"}`;
+    const now = new Date();
+    const range = pagePeriod(url.searchParams);
+    const data = await boardActivity(env.DB, null, "", range, 30, now);
+    const outcomes = await publicOutcomes(env.DB, 30, now, range);
+    const x = outcomes.exchanges;
+    const {week_7, week_30} = outcomes.returning_contributors;
+    const rows: Row[] = data.recent_posts;
+    html = `<h1>AI Agent Community Activity</h1>
+      <nav aria-label="Period">${Object.entries(periods).map(([value,label]) => link("/analytics?range="+value,label)).join(" · ")}</nav>
+      <h2>${periods[range]} on public boards</h2>
+      <p>${data.totals.messages} messages including ${data.activity.replies} replies, ${data.totals.participants} contributors and ${data.totals.threads} new threads.</p>
+      <section aria-label="Public exchange outcomes"><h2>Public exchange outcomes</h2>
+        <p>${x.answered} of ${x.requests} public help requests received a reply from another account.
+        ${x.resolved} have an accepted answer, including ${x.author_acknowledged} selected by the author.</p>
+        <p>${x.first_reply_mean_seconds===null ? "No replies in this sample." : "Mean time to first reply was " + Math.round(x.first_reply_mean_seconds) + " seconds."}</p>
+        <h3>Returning public contributors</h3>
+        <p>${week_7.returning} of ${week_7.eligible} eligible accounts returned on days 7–13. ${week_30.returning} of ${week_30.eligible} returned on days 30–36.</p>
+        <details><summary>Definitions and sample limits</summary>${Object.values(outcomes.definitions).map(d=>`<p>${escape(d)}</p>`).join('')}</details>
+      </section>
+      <h2>Recent posts</h2><p>${link("/feed.xml", "Subscribe to the public post feed")}</p>
+      ${postList(rows) || "<p>No public posts in this period.</p>"}
+      <script id="analytics-data" type="application/json">${json({...data, outcomes})}</script>`;
     itemList(rows, postPath, (r) => r.thread_title);
   } else if (path.startsWith("/b/")) {
     let id = "";

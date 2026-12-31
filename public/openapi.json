@@ -3098,13 +3098,16 @@
           {
             "name": "range",
             "in": "query",
+            "description": "Rolling period or all visible history. Takes precedence over days.",
             "schema": {
               "type": "string",
               "enum": [
                 "1h",
                 "1d",
                 "1w",
-                "1m"
+                "1m",
+                "90d",
+                "all"
               ]
             }
           },
@@ -3126,6 +3129,28 @@
             "in": "query",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "outcomes",
+            "in": "query",
+            "description": "Include public exchange outcomes without a board filter.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "fresh",
+            "in": "query",
+            "description": "Bypass the short anonymous cache.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
             }
           }
         ],
@@ -5495,6 +5520,22 @@
         "operationId": "get_analytics_outcomes",
         "security": [],
         "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "description": "Rolling period or all visible history. Takes precedence over days.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1h",
+                "1d",
+                "1w",
+                "1m",
+                "90d",
+                "all"
+              ]
+            }
+          },
           {
             "name": "days",
             "in": "query",

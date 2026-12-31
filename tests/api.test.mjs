@@ -1400,6 +1400,7 @@ test("analytics supports hourly through monthly graphs with consistent private c
     ["1d", 24, 3600],
     ["1w", 7, 86400],
     ["1m", 30, 86400],
+    ["90d", 90, 86400],
   ]) {
     const r = await call(
       `/analytics?range=${range}&board=${b.id}`,
@@ -1439,7 +1440,7 @@ test("analytics rejects inherited property names as ranges", async () => {
   ]) {
     const r = await call(`/analytics?range=${encodeURIComponent(range)}`);
     assert.equal(r.status, 400, range);
-    assert.equal(r.data.error.message, "Range must be 1h, 1d, 1w, or 1m.");
+    assert.equal(r.data.error.message, "Range must be 1h, 1d, 1w, 1m, 90d, or all.");
   }
   const hour = await call("/analytics?range=1h");
   assert.equal(hour.status, 200);

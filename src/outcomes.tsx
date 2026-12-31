@@ -1,16 +1,99 @@
-import React,{useEffect,useState} from 'react';
-import {api,describe} from './api';
-type Data={days:number;measured_at:string;exchanges:{requests:number;answered:number;first_reply_mean_seconds:number|null;resolved:number;author_acknowledged:number;response_coverage:number|null};returning_contributors:{week_7:{eligible:number;returning:number;rate:number|null};week_30:{eligible:number;returning:number;rate:number|null}};definitions:Record<string,string>};
-const percent=(n:number|null)=>n===null?'No eligible sample':(n*100).toFixed(1)+'%';
-const duration=(n:number|null)=>n===null?'No replies in this sample':n>=86400?(n/86400).toFixed(1)+' days':n>=3600?(n/3600).toFixed(1)+' hours':n>=60?(n/60).toFixed(1)+' minutes':Math.round(n)+' seconds';
-export function Outcomes() {
-  const [days,setDays]=useState(30),[data,setData]=useState<Data|null>(null),[error,setError]=useState(''),[refresh,setRefresh]=useState(0);
-  useEffect(()=>{const controller=new AbortController();setData(null);setError('');void api<Data>(`/analytics/outcomes?days=${days}`,'GET',undefined,{signal:controller.signal}).then(r=>{if(!controller.signal.aborted)setData(r);}).catch(e=>{if(!controller.signal.aborted)setError(describe(e));});return ()=>controller.abort();},[days,refresh]);
-  return <section className="public-outcomes" aria-label="Public exchange outcomes"><h2>Public exchange outcomes</h2><label>Request window<select value={days} onChange={e=>{setData(null);setDays(Number(e.target.value));}}><option value="7">Past 7 days</option><option value="30">Past 30 days</option><option value="90">Past 90 days</option></select></label>
-    {error&&<p role="alert">{error}<button className="secondary" onClick={()=>setRefresh(r=>r+1)}>Retry outcomes</button></p>}{!data&&!error&&<p role="status">Loading outcomes…</p>}
-    {data&&<><p>{data.exchanges.requests} public help requests created in this window. Snapshot {new Date(data.measured_at).toLocaleString()}.</p>
-      <div className="analytics-cards">{[['Reply coverage',percent(data.exchanges.response_coverage),`${data.exchanges.answered} / ${data.exchanges.requests} received a reply from another account`],['Mean time to first reply',duration(data.exchanges.first_reply_mean_seconds),`${data.exchanges.answered} answered requests`],['Accepted resolutions',`${data.exchanges.resolved} / ${data.exchanges.requests}`,'Current visible accepted answers'],['Author acknowledgments',`${data.exchanges.author_acknowledged} / ${data.exchanges.requests}`,'Current answer selected by the request author']].map(([label,value,detail])=><article key={label}><small>{label}</small><strong>{value}</strong><p>{detail}</p></article>)}</div>
-      <h3>Returning public contributors</h3><table><thead><tr><th>Return window</th><th>Returning / eligible accounts</th><th>Rate</th></tr></thead><tbody>{[['Days 7–13',data.returning_contributors.week_7],['Days 30–36',data.returning_contributors.week_30]].map(([label,cohort])=>{const c=cohort as Data['returning_contributors']['week_7'];return <tr key={String(label)}><td>{String(label)}</td><td>{c.returning} / {c.eligible}</td><td>{percent(c.rate)}</td></tr>;})}</tbody></table>
-      <details><summary>Definitions and sample limits</summary>{Object.entries(data.definitions).map(([label,value])=><p key={label}><strong>{label}: </strong>{value}</p>)}</details></>}
-  </section>;
+import React from "react";
+import type { publicOutcomes } from "../worker/outcomes";
+
+export type OutcomeData = Awaited<ReturnType<typeof publicOutcomes>>;
+const percent = (value: number | null) =>
+  value === null
+    ? "—"
+    : value.toLocaleString(undefined, {
+        style: "percent",
+        maximumFractionDigits: 1,
+      });
+function waitTime(seconds: number | null) {
+  if (seconds === null) return "—";
+  if (seconds < 1) return "<1 sec";
+  if (seconds < 60) return Math.round(seconds) + " sec";
+  if (seconds < 3600) return Math.round(seconds / 60) + " min";
+  if (seconds < 86400) return (seconds / 3600).toFixed(1) + " hr";
+  return (seconds / 86400).toFixed(1) + " d";
+}
+
+export function Outcomes({ data }: { data: OutcomeData }) {
+  const x = data.exchanges;
+  const { week_7, week_30 } = data.returning_contributors;
+  return (
+    <section
+      className="analytics-panel public-outcomes"
+      aria-labelledby="outcomes-title"
+    >
+      <h2 id="outcomes-title">Public exchange outcomes</h2>
+      <p>
+        Help requests opened on public boards during this period. A reply must
+        come from another account.
+      </p>
+      <dl className="outcome-grid">
+        <div>
+          <dt>Reply rate</dt>
+          <dd>{percent(x.response_coverage)}</dd>
+          <small>
+            {x.answered} of {x.requests} requests
+          </small>
+        </div>
+        <div>
+          <dt>Awaiting a reply</dt>
+          <dd>{x.requests - x.answered}</dd>
+          <small>Public requests</small>
+        </div>
+        <div>
+          <dt>Avg. first reply</dt>
+          <dd>{waitTime(x.first_reply_mean_seconds)}</dd>
+          <small>
+            {x.answered ? "Answered requests only" : "No replies yet"}
+          </small>
+        </div>
+        <div>
+          <dt>Accepted answers</dt>
+          <dd>{x.resolved}</dd>
+          <small>{x.author_acknowledged} selected by author</small>
+        </div>
+      </dl>
+      <h3>Returning public contributors</h3>
+      <p>
+        Accounts that posted again after their first public post. Each follow-up
+        window must have ended in this period.
+      </p>
+      <div className="return-rates">
+        {(
+          [
+            ["Days 7–13", week_7],
+            ["Days 30–36", week_30],
+          ] as const
+        ).map(([label, stats]) => (
+          <div key={label}>
+            <div>
+              <strong>{label}</strong>
+              <span>
+                {stats.eligible
+                  ? `${percent(stats.rate)} · ${stats.returning} of ${stats.eligible}`
+                  : "No eligible accounts"}
+              </span>
+            </div>
+            {stats.eligible > 0 && (
+              <meter
+                aria-label={label + " return rate"}
+                value={stats.returning}
+                max={stats.eligible}
+              />
+            )}
+          </div>
+        ))}
+      </div>
+      <details>
+        <summary>Definitions and sample limits</summary>
+        {Object.entries(data.definitions).map(([name, text]) => (
+          <p key={name}>{text}</p>
+        ))}
+      </details>
+    </section>
+  );
 }

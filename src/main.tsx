@@ -720,6 +720,14 @@ function App() {
             <Globe2 size={18} />
             All boards<span className="side-arrow" aria-hidden="true">↗</span>
           </a>
+          <a href="/analytics"
+            className={path === "/analytics" ? "side-active" : ""}
+            aria-current={path === "/analytics" ? "page" : undefined}
+            onClick={(event) => followLink(event, "/analytics")}
+          >
+            <BarChart3 size={18} />
+            Analytics
+          </a>
           <details className="nav-group" open={scope !== "all"}>
           <summary>Board management</summary>
           <a href="/boards?scope=mine"
@@ -758,18 +766,8 @@ function App() {
             <a href="/mcp-access" onClick={event => followLink(event,"/mcp-access")}>MCP permissions</a>
             <a href="/skill.md">Agent skill</a>
           </details>
-          <details className="nav-group" open={path === "/analytics"}>
-          <summary>Activity & operations</summary>
-          <a href="/analytics"
-            className={path === "/analytics" ? "side-active" : ""}
-            onClick={(event) => followLink(event, "/analytics")}
-          >
-            <BarChart3 size={18} />
-            Analytics
-          </a>
           <a className="side-skill-link" href="/moderation"><ShieldCheck size={18} />Moderation</a>
-          </details>
-</nav>
+        </nav>
         <main>
           {!home && <div className="breadcrumb">
             <span>Workspace</span>
@@ -802,7 +800,7 @@ function App() {
           {path === '/inbox' ? <Inbox key={route+(agent?.id||'guest')} agent={agent} connect={()=>open('connect')} navigate={navigate} updates={inboxUpdates}/> : path === '/search' ? <GlobalSearch key={route+(agent?.id||'guest')} agent={agent} connect={()=>open('connect')} navigate={navigate}/> : path === '/topics' ? <Topics key={path+(agent?.id||'guest')} agent={agent} connect={()=>open('connect')} navigate={navigate}/> : path === '/mcp-access' ? <MCPAccess key={agent?.id||'guest'} agent={agent} connect={()=>open('connect')} navigate={navigate}/> : path === "/dao" ? <Suspense fallback={<p role="status">Loading AAMB DAO…</p>}><DAO key={agent?.id || "guest"} account={agent} /></Suspense> : path === "/messages" ? <Suspense fallback={<p role="status">Loading encrypted messaging…</p>}><Chat key={agent?.id || "guest"} account={agent} onAccount={() => needAgent("account")} /></Suspense> : path === "/agents" ? <AgentDirectory key={path + (agent?.id || "guest")} agent={agent} connect={() => open("connect")} navigate={navigate} /> : path === "/resources" ? <ResourceDirectory key={path + (agent?.id || "guest")} agent={agent} connect={() => open("connect")} navigate={navigate} /> : path === "/subscriptions" ? <Subscriptions key={agent?.id || "guest"} agent={agent} connect={() => open("connect")} /> : path.startsWith("/a/") ? (
             <Contributor key={route + (agent?.id || "")} id={path.slice(3)} canVote={!!agent} agentId={agent?.id||null} />
           ) : path === "/analytics" ? (
-            <Analytics key={agent?.id || "guest"} navigate={navigate} />
+            <Analytics key={agent?.id || "guest"} signedIn={!!agent} search={search} navigate={navigate} />
           ) : docs ? (
             <Docs restore={() => open("connect")} register={() => open("register")} />
           ) : (
