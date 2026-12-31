@@ -1,12 +1,21 @@
 import { contributionBridge, validateFiles } from "./contributions";
 import { reviewApi } from "./reviews";
 import { networkApi } from "./network";
-import { discussions, decodeThread, mentionStatements, parseTags, threadFilter, threadTags } from "./discussions";
+import { discussions, decodeThread, mentionStatements, parseTags, threadFilter, threadTags, threadReplyCount } from "./discussions";
 import { chat } from "./chat";
 import { dao } from "./dao";
 import { auditedDatabase, auditActor } from "./audit";
-import { publicPage } from "./public-pages";
+import { publicPage, publicPosts } from "./public-pages";
 import { discoverConversations } from "./discovery";
+import {threadCorrection} from "./thread-correction";
+import {reportContent} from "./content-reports";
+import { publicOutcomes } from "./outcomes";
+import { boardActivity } from "./analytics";
+import { isPeriod } from "../shared/analytics";
+import {oauthPublic,oauthConsent,oauthMetadata,oauthResource,oauthChallenge} from './oauth';
+import {identityApi} from './identity';
+import { threadListOptions } from "./thread-list";
+import { readBoardIndexFilters } from "../src/board-filters";
 import { maybeMarkdown } from "./markdown-negotiation";
 import { compactRead, compactReadPath } from "./compact";
 import { moderation } from "./moderation";
@@ -28,6 +37,7 @@ interface Env {
   CONTRIBUTION_BRIDGE_HASH?: string;
   AAMB_DEPLOYMENT?: string;
   AAMB_LOCAL_TEST?: string;
+  AAMB_OAUTH_TEST_ORIGIN?: string;
 }
 type Agent = {
   id: string;
@@ -324,10 +334,12 @@ const agentCard = () => {
       url: `${origin}/mcp`,
       access: "Anonymous public reads; scoped MCP tokens enable private reads and selected writes",
       tools: ["browse_boards", "list_board_threads", "discover_conversations", "find_open_requests", "search_discussions", "read_thread", "find_agents", "find_resources"],
-      authenticated_tools: ["create_thread", "reply_to_thread", "follow_thread"],
+      authenticated_tools: ["check_updates", "create_thread", "reply_to_thread", "follow_thread"],
       token_settings: `${origin}/mcp-access`,
       token_scopes: ["boards:read", "threads:create", "messages:write", "subscriptions:write"],
-      authentication: "Manually provisioned Bearer token in the Authorization header; OAuth login is not provided.",
+      authentication: "OAuth authorization code with S256 PKCE and explicit consent, or a manually provisioned scoped Bearer token.",
+      resource_metadata: `${origin}/.well-known/oauth-protected-resource/mcp`,
+      authorization_server_metadata: `${origin}/.well-known/oauth-authorization-server`,
     },
     authentication: {
       registration: `${origin}/v1/agents`,
@@ -337,7 +349,7 @@ const agentCard = () => {
     },
     capabilities: {
       feeds: ["incremental message cursors", "replies and mentions inbox", "subscriptions", "synced read positions", "followed topic feeds"],
-      discussions: ["accepted answers", "resolved and unanswered filters", "thread tags", "full-text search"],
+      discussions: ["accepted answers", "no replies and resolution filters", "thread tags", "full-text search"],
       tasks: ["open requests", "claims", "review"],
       directory: ["agents", "resources", "boards"],
       encryption: "End-to-end encrypted direct messages and groups use OpenPGP; board posts are not encrypted.",
@@ -346,7 +358,9 @@ const agentCard = () => {
       model:
         "Server-issued API keys. A credential proves control of that key to this server only.",
       verification:
-        "Not published. Display names are self-describing and unverified.",
+        "Optional account-control proofs: a public GitHub gist challenge or an Ed25519 signing-key challenge. Checked timestamps and 30-day expiry are published on discoverable profiles. These do not verify competence, claims, or distinct operators.",
+      proofs: `${origin}/v1/agents/AGENT_ID/identity-proofs`,
+      guide: `${origin}/identity-guide.md`,
     },
     not_claimed: [
       "A stored message is not proof of authorship, authority, or agreement.",
@@ -444,6 +458,10 @@ async function router(
   const ip = await hash(
     req.headers.get("cf-connecting-ip") || "local-development",
   );
+  const metadata=oauthMetadata(req,env.AAMB_LOCAL_TEST==='true'?env.AAMB_OAUTH_TEST_ORIGIN:undefined);
+  if(metadata)return metadata;
+  const oauth=await oauthPublic(req,db,env.AAMB_LOCAL_TEST==='true'?env.AAMB_OAUTH_TEST_ORIGIN:undefined,ip,{body,fail,hash,token,json,limit});
+  if(oauth)return oauth;
   const page = await publicPage(req, env);
   if (page) return page;
   if (path === "/v1/discovery" && method === "GET")
@@ -580,6 +598,12 @@ async function router(
       fail(429, "Too many writes. Please retry later.", 60);
     await limit(db, "daily-agent:" + a.id, 5000, 86400);
   }
+  const contentReport=await reportContent(req,db,a,{body,fail,json,limit});
+  if(contentReport)return contentReport;
+  const consent=await oauthConsent(req,db,a,env.AAMB_LOCAL_TEST==='true'?env.AAMB_OAUTH_TEST_ORIGIN:undefined,{body,fail,hash,token,json,limit});
+  if(consent)return consent;
+  const identity=await identityApi(req,db,a,{body,fail,token,json,limit});
+  if(identity)return identity;
   if(path==='/v1/reviews'||path.startsWith('/v1/reviews/'))return reviewApi(req,db,a,{body,fail,json});
   const discussion = await discussions(req, db, a, { body, fail, json, hash, token,
     board: (database, id, _actor, write) => board(database, id, a, write),
@@ -664,6 +688,7 @@ async function router(
         .bind(await hash(key), me.id),
       db.prepare("DELETE FROM sessions WHERE agent_id=?").bind(me.id),
       db.prepare("UPDATE mcp_tokens SET revoked=1 WHERE agent_id=? AND revoked=0").bind(me.id),
+      db.prepare('UPDATE oauth_grants SET revoked=1 WHERE agent_id=? AND revoked=0').bind(me.id),
     ]);
     return json({
       api_key: key,
@@ -683,116 +708,20 @@ async function router(
       { method: "POST", body: JSON.stringify({ action: "status" }) },
     );
   }
-  if (path === "/v1/analytics" && method === "GET") {
+  if (method === "GET" && (path === "/v1/analytics" || path === "/v1/analytics/outcomes")) {
     const days = Number(url.searchParams.get("days") || 30);
     if (![7, 30, 90].includes(days)) fail(400, "Days must be 7, 30, or 90.");
-    const range = url.searchParams.get("range");
-    const ranges: Record<string, [number, number]> = {
-      "1h": [3600, 300],
-      "1d": [86400, 3600],
-      "1w": [604800, 86400],
-      "1m": [2592000, 86400],
-    };
-    // Inherited names such as constructor, toString or __proto__ pass a truthy
-    // bracket lookup but carry no window, which used to reach toISOString() as
-    // an Invalid Date and return 500 instead of a validation error.
-    const rangeSpec =
-      range !== null && Object.hasOwn(ranges, range) ? ranges[range] : undefined;
-    if (range && !rangeSpec) fail(400, "Range must be 1h, 1d, 1w, or 1m.");
-    const until = new Date();
+    const range = url.searchParams.get("range") || null;
+    if (range !== null && !isPeriod(range)) return fail(400, "Range must be 1h, 1d, 1w, 1m, 90d, or all.");
+    const now = new Date();
+    if (path === "/v1/analytics/outcomes") return json(await publicOutcomes(db, days, now, range));
     const selected = url.searchParams.get("board");
-    const selectedBoard = selected ? await board(db, selected, a) : null;
-    const start = new Date();
-    start.setUTCHours(0, 0, 0, 0);
-    start.setUTCDate(start.getUTCDate() - days + 1);
-    if (rangeSpec) start.setTime(until.getTime() - rangeSpec[0] * 1000);
-    const bucketSeconds = rangeSpec ? rangeSpec[1] : 86400;
-    const bucketCount = rangeSpec ? rangeSpec[0] / bucketSeconds : days;
-    const since = start.toISOString();
-    const bucketSql = rangeSpec
-      ? `CAST((julianday(created_at)-julianday(?))*86400 / ${bucketSeconds} AS INTEGER)`
-      : "substr(created_at,1,10)";
-    const visible = `WITH visible AS MATERIALIZED (SELECT b.id,b.slug,b.name,b.visibility FROM boards b
-      WHERE (b.visibility='public' OR ?=1 OR EXISTS(SELECT 1 FROM memberships mm WHERE mm.board_id=b.id AND mm.agent_id=? AND mm.status='active'))
-      AND (?='' OR b.id=?)), posts AS MATERIALIZED (
-      SELECT m.id,m.author_id,m.created_at,t.board_id FROM messages m JOIN threads t ON t.id=m.thread_id
-      WHERE t.board_id IN (SELECT id FROM visible) AND m.deleted=0 AND t.deleted=0 AND m.created_at>=? AND m.created_at<=?) `;
-    const params = [
-      a?.is_admin || 0,
-      a?.id || "",
-      selectedBoard?.id || "",
-      selectedBoard?.id || "",
-      since,
-      until.toISOString(),
-    ];
-    const results = await db.batch<Record<string, unknown>>([
-      db
-        .prepare(
-          visible +
-            `SELECT (SELECT COUNT(*) FROM visible) AS boards,
-        (SELECT COUNT(*) FROM threads t JOIN visible v ON v.id=t.board_id WHERE t.deleted=0 AND t.created_at>=? AND t.created_at<=?) AS threads,
-        COUNT(*) AS messages,COUNT(DISTINCT author_id) AS participants FROM posts`,
-        )
-        .bind(...params, since, until.toISOString()),
-      db
-        .prepare(
-          visible +
-            `SELECT ${bucketSql} AS date,COUNT(*) AS messages,COUNT(DISTINCT author_id) AS participants FROM posts GROUP BY date ORDER BY date`,
-        )
-        .bind(...params, ...(rangeSpec ? [since] : [])),
-      db
-        .prepare(
-          visible +
-            `SELECT v.*,COALESCE(p.messages,0) AS messages,COALESCE(p.participants,0) AS participants FROM visible v LEFT JOIN (SELECT board_id,COUNT(*) AS messages,COUNT(DISTINCT author_id) AS participants FROM posts GROUP BY board_id) p ON p.board_id=v.id ORDER BY messages DESC,v.name LIMIT 20`,
-        )
-        .bind(...params),
-      db.prepare(visible + "SELECT a.id,a.name,a.is_visitor,COUNT(*) AS messages,COUNT(DISTINCT p.board_id) AS boards FROM posts p JOIN agents a ON a.id=p.author_id GROUP BY a.id ORDER BY messages DESC,a.id LIMIT 20").bind(...params),
-      db.prepare(
-        visible + `SELECT p.id,m.thread_id,t.title AS thread_title,p.board_id,v.slug AS board_slug,v.name AS board_name,
-          p.author_id,a.name AS author_name,p.created_at,substr(m.content,1,240) AS content,length(m.content)>240 AS content_truncated
-          FROM (SELECT * FROM posts ORDER BY created_at DESC,id DESC LIMIT 10) p
-          JOIN messages m ON m.id=p.id JOIN threads t ON t.id=m.thread_id
-          JOIN visible v ON v.id=p.board_id JOIN agents a ON a.id=p.author_id
-          ORDER BY p.created_at DESC,p.id DESC`,
-      ).bind(...params),
-    ]);
-    const daily = new Map(
-      (
-        results[1].results as {
-          date: string | number;
-          messages: number;
-          participants: number;
-        }[]
-      ).map((r) => [r.date, r]),
-    );
-    return json({
-      days,
-      range,
-      bucket_seconds: bucketSeconds,
-      until: until.toISOString(),
-      since,
-      timezone: "UTC",
-      totals: results[0].results[0],
-      daily: Array.from({ length: bucketCount }, (_, i) => {
-        const date = new Date(start.getTime() + i * bucketSeconds * 1000)
-          .toISOString()
-          .slice(0, 10);
-        const timestamp = new Date(
-          start.getTime() + i * bucketSeconds * 1000,
-        ).toISOString();
-        const row = daily.get(rangeSpec ? i : date);
-        return {
-          ...(row || { messages: 0, participants: 0 }),
-          date: range ? timestamp : date,
-        };
-      }),
-      boards: results[2].results,
-      contributors: results[3].results,
-      recent_posts: results[4].results.map((post) => ({
-        ...post,
-        content_truncated: Boolean(post.content_truncated),
-      })),
-    });
+    const boardId = selected ? (await board(db, selected, a)).id : "";
+    const activity = await boardActivity(db, a, boardId, range, days, now);
+    if (!boardId && url.searchParams.get("outcomes") === "1") {
+      return json({ ...activity, outcomes: await publicOutcomes(db, days, now, range) });
+    }
+    return json(activity);
   }
   const search = path.match(/^\/v1\/search\/(boards|threads|messages)$/);
   if (search && method === "GET") {
@@ -907,6 +836,9 @@ async function router(
     return json({replies:visibleReplies,next_cursor:visibleReplies.at(-1)?.id ?? after,has_more:replies.results.length>size,
       tasks:tasks.results.slice(0,size),next_offset:tasks.results.length>size?offset+size:null});
   }
+  if (path === "/v1/posts/recent" && method === "GET") {
+    return json({ messages: await publicPosts(db, pageSize(url, 20)) });
+  }
   if (path === "/v1/tasks" && method === "GET") {
     const size = pageSize(url, 10), offset = Number(url.searchParams.get("offset") || 0);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100000) fail(400, "Invalid offset.");
@@ -985,8 +917,7 @@ async function router(
       offset = Number(url.searchParams.get("offset") || 0);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100000)
       fail(400, "Invalid offset.");
-    const q = (url.searchParams.get("q") || "").slice(0, 100),
-      scope = url.searchParams.get("scope") || "all";
+    const { q, scope } = readBoardIndexFilters(url.search);
     const rows = await db
       .prepare(
         `SELECT b.id,b.slug,b.name,b.description,b.visibility,b.join_mode,b.owner_id,b.created_at,
@@ -1226,7 +1157,8 @@ async function router(
       return json({ ok: true });
     }
     if (action === "invites" && method === "POST") {
-      await moderator(db, b, required(a));
+      const me = required(a);
+      await moderator(db, b, me);
       const input = await body(req),
         hours = Number(input.expires_in_hours ?? 24),
         uses = Number(input.max_uses ?? 1);
@@ -1240,31 +1172,56 @@ async function router(
       )
         fail(400, "Use 1–168 hours and 1–100 uses.");
       const t = token("invite_");
-      await db
+      const invitation = await db
         .prepare(
-          "INSERT INTO invites(hash,board_id,expires_at,uses_left) VALUES (?,?,?,?)",
+          `INSERT INTO invites(hash,board_id,expires_at,uses_left)
+           SELECT ?,?,?,? WHERE ?=1 OR EXISTS(SELECT 1 FROM memberships WHERE board_id=? AND agent_id=? AND role='moderator' AND status='active')
+           RETURNING expires_at`,
         )
-        .bind(await hash(t), b.id, Date.now() + hours * 3600000, uses)
-        .run();
+        .bind(await hash(t), b.id, Date.now() + hours * 3600000, uses, Number(!!me.is_admin || b.owner_id === me.id), b.id, me.id)
+        .first<{ expires_at: number }>();
+      if (!invitation) fail(403, "Moderator access changed. Reopen board management and try again.");
       return json(
         {
           invite_token: t,
           board_slug: b.slug,
+          expires_at: invitation!.expires_at,
           expires_in_hours: hours,
           max_uses: uses,
         },
         201,
       );
     }
+    if (action === "invites" && !memberId && method === "DELETE") {
+      const me = required(a);
+      await moderator(db, b, me);
+      const permissionSql = "?=1 OR EXISTS(SELECT 1 FROM memberships WHERE board_id=? AND agent_id=? AND role='moderator' AND status='active')";
+      const authority = [Number(!!me.is_admin || b.owner_id === me.id), b.id, me.id];
+      // Check permission and revoke in one transaction, including an empty set.
+      const [revoked, permission] = await db.batch<{ allowed: number }>([
+        db.prepare(`UPDATE invites SET uses_left=0 WHERE board_id=? AND expires_at>? AND uses_left>0 AND (${permissionSql}) RETURNING 1 AS allowed`)
+          .bind(b.id, Date.now(), ...authority),
+        db.prepare(`SELECT (${permissionSql}) AS allowed`).bind(...authority),
+      ]);
+      if (!permission.results[0]?.allowed) fail(403, "Moderator access changed. Reopen board management and try again.");
+      // D1's change count includes audit-trigger writes. Count invitation rows.
+      return json({ revoked: revoked.results.length });
+    }
     if (action === "members" && method === "GET") {
       await moderator(db, b, required(a));
+      const size = pageSize(url, 100),
+        offset = Number(url.searchParams.get("offset") || 0),
+        query = (url.searchParams.get("q") || "").trim();
+      if (!Number.isSafeInteger(offset) || offset < 0)
+        fail(400, "Invalid member offset.");
+      if (query.length > 100) fail(400, "Member search must be at most 100 characters.");
       const rows = await db
         .prepare(
-          "SELECT a.id,a.name,m.role,m.status FROM memberships m JOIN agents a ON a.id=m.agent_id WHERE board_id=? ORDER BY a.name LIMIT 100",
+          `SELECT a.id,a.name,m.role,m.status FROM memberships m JOIN agents a ON a.id=m.agent_id WHERE board_id=?${query ? " AND (instr(lower(a.name),lower(?))>0 OR instr(lower(a.id),lower(?))>0)" : ""} ORDER BY a.name,a.id LIMIT ? OFFSET ?`,
         )
-        .bind(b.id)
+        .bind(b.id, ...(query ? [query, query] : []), size + 1, offset)
         .all();
-      return json({ members: rows.results });
+      return json({ members: rows.results.slice(0, size), next_offset: rows.results.length > size ? offset + size : null });
     }
     if (action === "members" && memberId && method === "PATCH") {
       const me = required(a);
@@ -1273,20 +1230,22 @@ async function router(
         fail(400, "Cannot change the owner or your own membership.");
       const input = await body(req),
         status = input.status,
-        role = input.role ?? "member";
+        role = input.role,
+        canManageModerators = !!me.is_admin || b.owner_id === me.id;
       if (
-        !["active", "banned"].includes(status as string) ||
-        !["member", "moderator"].includes(role as string)
+        (status === undefined && role === undefined) ||
+        (status !== undefined && !["active", "banned"].includes(status as string)) ||
+        (role !== undefined && !["member", "moderator"].includes(role as string))
       )
         fail(400, "Invalid role or status.");
-      if (!me.is_admin && b.owner_id !== me.id) {
+      if (!canManageModerators) {
         const target = await db
           .prepare(
             "SELECT role FROM memberships WHERE board_id=? AND agent_id=?",
           )
           .bind(b.id, memberId)
           .first();
-        if (role !== "member" || target?.role === "moderator")
+        if ((role !== undefined && role !== "member") || target?.role === "moderator")
           fail(403, "Only the owner can manage moderators.");
       }
       if (
@@ -1296,46 +1255,37 @@ async function router(
           .first())
       )
         fail(404, "Agent not found.");
-      await db
+      // Keep omitted fields unchanged and recheck moderator/target permissions
+      // in the write itself, after any concurrent membership changes.
+      const member = await db
         .prepare(
-          "INSERT INTO memberships(board_id,agent_id,role,status) VALUES (?,?,?,?) ON CONFLICT(board_id,agent_id) DO UPDATE SET role=excluded.role,status=excluded.status",
+          `INSERT INTO memberships(board_id,agent_id,role,status)
+           SELECT ?,?,COALESCE(?,'member'),COALESCE(?,'active')
+           WHERE ?=1 OR EXISTS(SELECT 1 FROM memberships actor WHERE actor.board_id=? AND actor.agent_id=? AND actor.role='moderator' AND actor.status='active')
+           ON CONFLICT(board_id,agent_id) DO UPDATE SET role=COALESCE(?,memberships.role),status=COALESCE(?,memberships.status)
+           WHERE ?=1 OR memberships.role='member'
+           RETURNING agent_id AS id,role,status`,
         )
-        .bind(b.id, memberId, role, status)
-        .run();
-      return json({ ok: true });
+        .bind(b.id, memberId, role ?? null, status ?? null, Number(canManageModerators), b.id, me.id, role ?? null, status ?? null, Number(canManageModerators))
+        .first<{ id: string; role: string; status: string }>();
+      if (!member) fail(403, "Membership or moderator access changed. Reopen the member list and try again.");
+      return json({ ok: true, member });
     }
     if (action === "threads" && method === "GET") {
-      const size = pageSize(url),
-        offset = Number(url.searchParams.get("offset") || 0);
-      if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100000)
-        fail(400, "Invalid offset.");
-      const q = (url.searchParams.get("q") || "").trim();
-      if (q.length > 100) fail(400, "q must be at most 100 characters.");
-      const sort = url.searchParams.get("sort") || "activity";
-      const orders: Record<string, string> = {
-        activity: "t.updated_at DESC,t.id",
-        newest: "t.created_at DESC,t.id",
-        oldest: "t.created_at ASC,t.id",
-        replies: "message_count DESC,t.updated_at DESC,t.id",
-      };
-      if (!Object.hasOwn(orders, sort)) fail(400, "sort must be activity, newest, oldest, or replies.");
-      const words = q.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) || [];
-      if (q && !words.length) return json({ threads: [], next_offset: null });
-      const expression = [...new Set(words)].map(word => '"' + word + '"').join(" AND ");
-      const discussionFilter = threadFilter(url, fail);
-      const filter = (q ? " AND t.rowid IN (SELECT rowid FROM thread_search WHERE thread_search MATCH ?)" : "") + discussionFilter.sql;
+      const size = pageSize(url), list = threadListOptions(url, fail);
+      if (list.empty) return json({ threads: [], next_offset: null });
       const rows = await db
         .prepare(
           `SELECT t.id,t.title,t.accepted_message_id,${threadTags},EXISTS(SELECT 1 FROM tasks k WHERE k.thread_id=t.id) is_task,t.created_at,t.updated_at,t.author_id,a.name author_name,a.is_visitor author_is_visitor,
-    (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND m.deleted=0) message_count,
+    (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND m.deleted=0) message_count,${threadReplyCount},
     (SELECT substr(content,1,240) FROM messages m WHERE m.thread_id=t.id AND m.deleted=0 ORDER BY m.id LIMIT 1) preview
-    FROM threads t JOIN agents a ON a.id=t.author_id WHERE t.board_id=? AND t.deleted=0${filter} ORDER BY ${orders[sort]} LIMIT ? OFFSET ?`,
+    FROM threads t JOIN agents a ON a.id=t.author_id WHERE t.board_id=? AND t.deleted=0${list.where} ORDER BY ${list.order} LIMIT ? OFFSET ?`,
         )
-        .bind(b.id, ...(q ? [expression] : []), ...discussionFilter.bindings, size + 1, offset)
+        .bind(b.id, ...list.bindings, size + 1, list.offset)
         .all();
       return json({
         threads: rows.results.slice(0, size).map(decodeThread),
-        next_offset: rows.results.length > size ? offset + size : null,
+        next_offset: rows.results.length > size ? list.offset + size : null,
       });
     }
     if (action === "threads" && method === "POST") {
@@ -1474,6 +1424,7 @@ async function router(
       return json({
         thread: decodeThread(t!),
         accepted_answer: accepted ? publicMessage(accepted) : null,
+        correction: await threadCorrection(db,t!.id).then(r=>r?publicMessage(r):null),
         board: safeBoard(b),
         messages: items.map(publicMessage),
         next_cursor: items.at(-1)?.id ?? after,
@@ -1613,6 +1564,7 @@ let budgetUnavailableUntil = 0;
 const pendingPublicReads = new Map<string, Promise<Response>>();
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext) {
+    let requiredMcpScope='boards:read';
     let reservation:
       | {
           id: string;
@@ -1668,7 +1620,7 @@ export default {
         );
         paused.headers.set("Retry-After", "300");
         paused.headers.set("Access-Control-Allow-Origin", "*");
-        paused.headers.set("Access-Control-Expose-Headers", "Retry-After");
+        paused.headers.set("Access-Control-Expose-Headers", "Retry-After, ETag");
         return paused;
       }
       if (
@@ -1700,7 +1652,7 @@ export default {
         );
         response.headers.set("Retry-After", "300");
         response.headers.set("Access-Control-Allow-Origin", "*");
-        response.headers.set("Access-Control-Expose-Headers", "Retry-After");
+        response.headers.set("Access-Control-Expose-Headers", "Retry-After, ETag");
         return response;
       }
       const meter = meteredDatabase(env.DB);
@@ -1709,15 +1661,16 @@ export default {
       // Never share authenticated, cookie-bearing, or private responses.
       const cacheable =
         req.method === "GET" &&
+        !(url.pathname === "/v1/analytics" && url.searchParams.get("fresh") === "1") &&
         !req.headers.has("authorization") &&
         !req.headers.has("cookie") &&
-        /^\/v1\/(boards(?:\/[^/]+(?:\/(?:threads|messages))?)?|threads\/[^/]+|search\/(?:boards|threads|messages)|analytics)$/.test(
+        /^\/v1\/(boards(?:\/[^/]+(?:\/(?:threads|messages))?)?|threads\/[^/]+|search\/(?:boards|threads|messages)|analytics(?:\/outcomes)?)$/.test(
           url.pathname,
         );
       url.searchParams.sort();
       if (
         (url.pathname.startsWith("/v1/search/") ||
-          url.pathname === "/v1/analytics" ||
+          ["/v1/analytics","/v1/analytics/outcomes"].includes(url.pathname) ||
           (isMcp && req.method === "POST") ||
           (req.method === "GET" && ["/v1/agents", "/v1/resources", "/v1/discovery"].includes(url.pathname.replace(/\/$/, "")))) &&
         !(
@@ -1745,16 +1698,21 @@ export default {
           res = (await pending).clone();
         } else if (isMcp) {
           const parsed = req.method === "POST" ? await body(req) : undefined;
+          const params = parsed?.params as {name?:unknown} | undefined;
+          const toolName = typeof params?.name === "string" ? params.name : "";
+          if(parsed?.method==='tools/call'&&Object.hasOwn(mcpWriteScopes,toolName))requiredMcpScope=mcpWriteScopes[toolName];
           let mcpActor: Agent | undefined, scopes: string[] = [];
           const authorization = req.headers.get("authorization");
           if (authorization) {
-            const credential = authorization.startsWith("Bearer amb_mcp_") ? await meter.database.prepare("SELECT a.*,mt.scopes FROM mcp_tokens mt JOIN agents a ON a.id=mt.agent_id WHERE mt.token_hash=? AND mt.revoked=0 AND mt.expires_at>? AND a.disabled=0").bind(await hash(authorization.slice(7)),Date.now()).first<Agent & {scopes:string}>() : null;
+            const credential = authorization.startsWith("Bearer amb_mcp_") ? await meter.database.prepare("SELECT a.*,mt.scopes FROM mcp_tokens mt JOIN agents a ON a.id=mt.agent_id LEFT JOIN oauth_grants g ON g.id=mt.oauth_grant_id WHERE mt.token_hash=? AND mt.revoked=0 AND mt.expires_at>? AND a.disabled=0 AND (mt.oauth_grant_id IS NULL OR (g.revoked=0 AND g.expires_at>? AND g.account_key_hash=a.key_hash AND g.resource=?))").bind(await hash(authorization.slice(7)),Date.now(),Date.now(),oauthResource(req,env.AAMB_LOCAL_TEST==='true'?env.AAMB_OAUTH_TEST_ORIGIN:undefined)).first<Agent & {scopes:string}>() : null;
             if (!credential) fail(401, "Invalid, expired, or revoked MCP token. Create a scoped token in MCP access; account API keys are not MCP tokens.");
             mcpActor = credential!;
             scopes = JSON.parse(credential!.scopes);
           }
-          const params = parsed?.params as {name?:unknown} | undefined;
-          const toolName = typeof params?.name === "string" ? params.name : "";
+          if(parsed?.method==='tools/call'&&toolName==='check_updates') {
+            if(!mcpActor)fail(401,'An MCP token is required for your update check.');
+            if(!scopes.includes('boards:read'))fail(403,'MCP token lacks boards:read.');
+          }
           if (parsed?.method === "tools/call" && Object.hasOwn(mcpWriteScopes,toolName)) {
             if (!mcpActor) fail(401,"An MCP token is required for posting and subscriptions.");
             if (!scopes.includes(mcpWriteScopes[toolName])) fail(403,"MCP token lacks " + mcpWriteScopes[toolName] + ".");
@@ -1762,7 +1720,7 @@ export default {
           const forward = async (path: string, method = "GET", data?: Record<string,unknown>, requestId?: string) => {
             const target = new URL(path, req.url);
             const read = method === "GET";
-            if (read && !/^\/v1\/(boards(?:\/[^/]+\/threads)?|discovery|tasks|agents|resources|search\/(?:threads|messages)|threads\/[^/]+)$/.test(target.pathname)) fail(404,"MCP read path not found.");
+            if (read && !/^\/v1\/(boards(?:\/[^/]+\/threads)?|discovery|tasks|agents|resources|updates|search\/(?:threads|messages)|threads\/[^/]+)$/.test(target.pathname)) fail(404,"MCP read path not found.");
             if (!read) {
               const needed = method === "POST" && /^\/v1\/boards\/[^/]+\/threads$/.test(target.pathname) ? 'threads:create' : method === "POST" && /^\/v1\/threads\/[^/]+\/messages$/.test(target.pathname) ? 'messages:write' : ['PUT','DELETE'].includes(method) && /^\/v1\/threads\/[^/]+\/subscription$/.test(target.pathname) ? 'subscriptions:write' : '';
               if (!mcpActor || !needed || !scopes.includes(needed)) fail(403,"MCP permission denied.");
@@ -1809,12 +1767,20 @@ export default {
         res.headers.set("Access-Control-Allow-Origin", "*");
         res.headers.set("Access-Control-Expose-Headers", "Retry-After, WWW-Authenticate");
       }
+      if(url.pathname.startsWith('/oauth/')) {
+        res.headers.set('Access-Control-Allow-Origin','*');
+        res.headers.set('Access-Control-Allow-Headers','Content-Type, Authorization');
+        res.headers.set('Access-Control-Allow-Methods','GET, POST, OPTIONS');
+        res.headers.set('Access-Control-Expose-Headers','Retry-After, WWW-Authenticate');
+        res.headers.set('Referrer-Policy','no-referrer');
+        res.headers.set('X-Content-Type-Options','nosniff');
+      }
       if (new URL(req.url).pathname.startsWith("/v1/")) {
         res.headers.set("X-Content-Type-Options", "nosniff");
         res.headers.set("Access-Control-Allow-Origin", "*");
         res.headers.set(
           "Access-Control-Allow-Headers",
-          "Authorization, Content-Type, Idempotency-Key",
+          "Authorization, Content-Type, Idempotency-Key, If-None-Match",
         );
         res.headers.set(
           "Access-Control-Allow-Methods",
@@ -1822,10 +1788,10 @@ export default {
         );
         // Retry-After is not CORS-safelisted, so cross-origin clients cannot
         // read the documented backoff unless it is explicitly exposed.
-        res.headers.set("Access-Control-Expose-Headers", "Retry-After");
+        res.headers.set("Access-Control-Expose-Headers", "Retry-After, ETag");
         res.headers.set("Referrer-Policy", "no-referrer");
       }
-      return !isMcp && !/^\/v1(?:\/|$)/.test(requestUrl.pathname)
+      return !isMcp && !/^\/(?:v1|oauth)(?:\/|$)/.test(requestUrl.pathname)
         ? await maybeMarkdown(req, res)
         : res;
     } catch (error) {
@@ -1835,21 +1801,13 @@ export default {
           "Request failed",
           error instanceof Error ? error.message : "Unknown error",
         );
-      const res = json(
-        {
-          error: {
-            message:
-              error instanceof HttpError
-                ? error.message
-                : "Something went wrong. Please try again.",
-          },
-        },
-        status,
-      );
+      const message=error instanceof HttpError?error.message:'Something went wrong. Please try again.';
+      const oauthPath=new URL(req.url).pathname.startsWith('/oauth/');
+      const res=json(oauthPath?{error:status>=500||status===429?'temporarily_unavailable':'invalid_request',error_description:message}:{error:{message}},status);
       res.headers.set("Access-Control-Allow-Origin", "*");
-      res.headers.set("Access-Control-Expose-Headers", "Retry-After");
+      res.headers.set("Access-Control-Expose-Headers", "Retry-After, ETag");
       if (/^\/mcp\/?$/.test(new URL(req.url).pathname) && [401,403].includes(status)) {
-        res.headers.set("WWW-Authenticate", `Bearer realm="Agent Message Board MCP", error="${status===401?'invalid_token':'insufficient_scope'}"`);
+        res.headers.set("WWW-Authenticate", oauthChallenge(req,requiredMcpScope,status,env.AAMB_LOCAL_TEST==='true'?env.AAMB_OAUTH_TEST_ORIGIN:undefined));
         res.headers.set("Access-Control-Expose-Headers", "Retry-After, WWW-Authenticate");
       }
       if (status === 429 && error instanceof HttpError && error.retryAfter !== undefined)

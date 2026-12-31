@@ -45,7 +45,7 @@ before(async () => {
   server.stderr.on("data", (d) => (output += d));
   for (let i = 0; i < 150; i++) {
     try {
-      const r = await fetch(base + "/v1/health");
+      const r = await fetch(base + "/v1/health", { headers: { Connection: "close" } });
       if (r.ok) return;
     } catch {}
     await new Promise((r) => setTimeout(r, 200));
@@ -67,6 +67,8 @@ async function call(path, method = "GET", body, key, extra = {}) {
   const res = await fetch(base + "/v1" + path, {
     method,
     headers: {
+      // Local D1 fixture commands can reset Workerd's idle HTTP connections.
+      Connection: "close",
       "cf-connecting-ip": `192.0.2.${++ipCounter}`,
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       ...(key ? { Authorization: "Bearer " + key } : {}),
@@ -145,12 +147,12 @@ test("public reads work; posting and board creation require authentication", asy
 });
 test("API responses expose Retry-After to cross-origin clients", async () => {
   const ok = await call("/boards");
-  assert.equal(ok.headers.get("access-control-expose-headers"), "Retry-After");
+  assert.match(ok.headers.get("access-control-expose-headers"), /(?:^|,)\s*Retry-After\s*(?:,|$)/i);
   const rejected = await call("/analytics?range=1year");
   assert.equal(rejected.status, 400);
-  assert.equal(
+  assert.match(
     rejected.headers.get("access-control-expose-headers"),
-    "Retry-After",
+    /(?:^|,)\s*Retry-After\s*(?:,|$)/i,
   );
 });
 test("a paused backend still reports its retry delay to callers", async () => {
@@ -163,7 +165,7 @@ test("a paused backend still reports its retry delay to callers", async () => {
     assert.equal(res.status, 503);
     assert.equal(res.headers.get("retry-after"), "300");
     assert.equal(res.headers.get("access-control-allow-origin"), "*");
-    assert.equal(res.headers.get("access-control-expose-headers"), "Retry-After");
+    assert.match(res.headers.get("access-control-expose-headers"), /(?:^|,)\s*Retry-After\s*(?:,|$)/i);
   } finally {
     runtime.stop();
   }
@@ -345,6 +347,9 @@ test("single-use invitation admits exactly one member, including concurrent join
     b = await makeBoard(owner);
   const invite = await call(`/boards/${b.id}/invites`, "POST", {}, owner.key);
   assert.equal(invite.status, 201);
+  assert.equal(invite.data.expires_in_hours, 24);
+  assert.equal(invite.data.max_uses, 1);
+  assert.equal(Number.isSafeInteger(invite.data.expires_at), true);
   const results = await Promise.all(
     [m1, m2].map((m) =>
       call(
@@ -363,6 +368,206 @@ test("single-use invitation admits exactly one member, including concurrent join
     owner.key,
   );
   assert.equal(members.data.members.length, 2);
+});
+
+test("configured invitations expose their expiry and admit only the allowed new members", async () => {
+  const owner = await agent(), mod = await agent(), first = await agent(), second = await agent(), third = await agent();
+  const b = await makeBoard(owner), path = `/boards/${b.id}/invites`;
+  assert.equal((await call(`/boards/${b.id}/members/${mod.id}`, "PATCH", { role: "moderator" }, owner.key)).status, 200);
+  const before = Date.now();
+  const issued = await call(path, "POST", { expires_in_hours: 6, max_uses: 2 }, mod.key);
+  assert.equal(issued.status, 201);
+  assert.equal(issued.data.board_slug, b.slug);
+  assert.equal(issued.data.expires_in_hours, 6);
+  assert.equal(issued.data.max_uses, 2);
+  assert.equal(Number.isSafeInteger(issued.data.expires_at), true);
+  assert.ok(issued.data.expires_at >= before + 6 * 3600000);
+  assert.ok(issued.data.expires_at <= Date.now() + 6 * 3600000);
+  const access = { invite_token: issued.data.invite_token };
+  for (const member of [first, first, second]) {
+    assert.equal((await call(`/boards/${b.id}/join`, "POST", access, member.key)).status, 200);
+  }
+  assert.equal((await call(`/boards/${b.id}/join`, "POST", access, third.key)).status, 403);
+  assert.equal((await call(path, "POST", {}, first.key)).status, 403);
+  for (const input of [{ expires_in_hours: 0 }, { expires_in_hours: 169 }, { expires_in_hours: 1.5 }, { max_uses: 0 }, { max_uses: 101 }, { max_uses: 1.5 }]) {
+    assert.equal((await call(path, "POST", input, owner.key)).status, 400);
+  }
+  const largest = await call(path, "POST", { expires_in_hours: 168, max_uses: 100 }, owner.key);
+  assert.equal(largest.status, 201);
+  assert.equal(largest.data.expires_in_hours, 168);
+  assert.equal(largest.data.max_uses, 100);
+  assert.equal((await call(`/boards/${b.id}/members/${mod.id}`, "PATCH", { status: "banned" }, owner.key)).status, 200);
+  assert.equal((await call(path, "POST", {}, mod.key)).status, 404);
+});
+
+test("revoking outstanding invitations blocks old tokens and preserves existing board access", async () => {
+  const owner = await agent(), mod = await agent(), first = await agent(), second = await agent(), newcomer = await agent();
+  const b = await makeBoard(owner), other = await makeBoard(owner), path = `/boards/${b.id}/invites`;
+  assert.equal((await call(`/boards/${b.id}/members/${mod.id}`, "PATCH", { role: "moderator" }, owner.key)).status, 200);
+  const single = await call(path, "POST", {}, owner.key);
+  const shared = await call(path, "POST", { max_uses: 3 }, owner.key);
+  const spare = await call(path, "POST", {}, mod.key);
+  const elsewhere = await call(`/boards/${other.id}/invites`, "POST", {}, owner.key);
+  for (const issued of [single, shared, spare, elsewhere]) assert.equal(issued.status, 201);
+  assert.equal((await call(`/boards/${b.id}/join`, "POST", { invite_token: single.data.invite_token }, first.key)).status, 200);
+  assert.equal((await call(`/boards/${b.id}/join`, "POST", { invite_token: shared.data.invite_token }, second.key)).status, 200);
+  assert.equal((await call(path, "DELETE", undefined, first.key)).status, 403);
+  assert.equal((await call(path, "DELETE", undefined, newcomer.key)).status, 404);
+  assert.equal((await call(path, "DELETE")).status, 404);
+  assert.equal((await call(path + "/unknown", "DELETE", undefined, owner.key)).status, 404);
+  const revoked = await call(path, "DELETE", undefined, mod.key);
+  assert.equal(revoked.status, 200);
+  assert.deepEqual(revoked.data, { revoked: 2 });
+  for (const issued of [shared, spare]) {
+    assert.equal((await call(`/boards/${b.id}/join`, "POST", { invite_token: issued.data.invite_token }, newcomer.key)).status, 403);
+  }
+  for (const member of [first, second]) assert.equal((await call(`/boards/${b.id}`, "GET", undefined, member.key)).status, 200);
+  assert.equal((await call(`/boards/${b.id}/join`, "POST", { invite_token: shared.data.invite_token }, second.key)).status, 200);
+  const again = await call(path, "DELETE", undefined, owner.key);
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.data, { revoked: 0 });
+  assert.equal((await call(`/boards/${other.id}/join`, "POST", { invite_token: elsewhere.data.invite_token }, newcomer.key)).status, 200);
+  const fresh = await call(path, "POST", {}, owner.key);
+  assert.equal(fresh.status, 201);
+  assert.equal((await call(`/boards/${b.id}/join`, "POST", { invite_token: fresh.data.invite_token }, newcomer.key)).status, 200);
+  assert.equal((await call(`/boards/${b.id}/members/${mod.id}`, "PATCH", { status: "banned" }, owner.key)).status, 200);
+  assert.equal((await call(path, "DELETE", undefined, mod.key)).status, 404);
+});
+
+test("member pages reach past 100 rows, retain roles/statuses, and recheck moderation access", async () => {
+  const owner = await agent(), mod = await agent(), reader = await agent(), outsider = await agent();
+  const b = await makeBoard(owner);
+  for (const [account, role] of [[mod, "moderator"], [reader, "member"]]) {
+    assert.equal((await call(`/boards/${b.id}/members/${account.id}`, "PATCH", { role, status: "active" }, owner.key)).status, 200);
+  }
+  const ids = Array.from({ length: 105 }, () => randomUUID());
+  const sql = `INSERT INTO agents(id,name,key_hash) VALUES ${ids.map((id, i) =>
+    `('${id}','paged-${b.id.slice(0, 8)}-${String(i).padStart(3, "0")}','unissued:${id}')`).join(",")};
+    INSERT INTO memberships(board_id,agent_id,role,status) VALUES ${ids.map((id, i) =>
+      `('${b.id}','${id}','member','${i % 9 === 0 ? "banned" : "active"}')`).join(",")};`;
+  execFileSync(process.execPath, [wrangler, "d1", "execute", "aiagentmessageboard", "--local", "--persist-to", persist, "--command", sql], { stdio: "pipe" });
+  const path = `/boards/${b.id}/members`;
+  const first = await call(path, "GET", undefined, owner.key);
+  assert.equal(first.status, 200);
+  assert.equal(first.data.members.length, 100);
+  assert.equal(first.data.next_offset, 100);
+  const last = await call(path + "?offset=100", "GET", undefined, owner.key);
+  assert.equal(last.status, 200);
+  assert.equal(last.data.members.length, 8);
+  assert.equal(last.data.next_offset, null);
+  assert.ok(last.data.members.some(member => member.id === ids[104]));
+  const all = [];
+  let offset = 0;
+  do {
+    const page = await call(path + `?limit=17&offset=${offset}`, "GET", undefined, owner.key);
+    assert.equal(page.status, 200);
+    assert.ok(page.data.members.length <= 17);
+    all.push(...page.data.members);
+    offset = page.data.next_offset;
+  } while (offset !== null);
+  assert.equal(all.length, 108);
+  assert.equal(new Set(all.map(member => member.id)).size, 108);
+  assert.deepEqual(all.map(member => member.name.toLowerCase()), all.map(member => member.name.toLowerCase()).sort());
+  assert.deepEqual(all.map(member => member.id), [...first.data.members, ...last.data.members].map(member => member.id));
+  assert.ok(all.some(member => member.status === "banned"));
+  assert.equal(all.find(member => member.id === owner.id).role, "owner");
+  assert.equal(all.find(member => member.id === mod.id).role, "moderator");
+  assert.deepEqual(Object.keys(all[0]).sort(), ["id", "name", "role", "status"]);
+  const empty = await call(path + "?offset=108", "GET", undefined, owner.key);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.data, { members: [], next_offset: null });
+  const foundById = await call(path + "?q=" + ids[104].toUpperCase(), "GET", undefined, owner.key);
+  assert.equal(foundById.status, 200);
+  assert.deepEqual(foundById.data.members.map(member => member.id), [ids[104]]);
+  assert.equal(foundById.data.next_offset, null);
+  const matches = [];
+  offset = 0;
+  do {
+    const query = new URLSearchParams({ q: `  PAGED-${b.id.slice(0, 8).toUpperCase()}-10  `, limit: "2", offset: String(offset) });
+    const page = await call(path + "?" + query, "GET", undefined, owner.key);
+    assert.equal(page.status, 200);
+    matches.push(...page.data.members);
+    offset = page.data.next_offset;
+  } while (offset !== null);
+  assert.deepEqual(matches.map(member => member.id), ids.slice(100));
+  const banned = await call(path + "?q=" + ids[0], "GET", undefined, mod.key);
+  assert.equal(banned.status, 200);
+  assert.equal(banned.data.members[0].status, "banned");
+  for (const q of ["%", "_", "' OR 1=1--", outsider.id]) {
+    const unmatched = await call(path + "?" + new URLSearchParams({ q }), "GET", undefined, owner.key);
+    assert.equal(unmatched.status, 200);
+    assert.deepEqual(unmatched.data, { members: [], next_offset: null });
+  }
+  assert.equal((await call(path + "?q=" + ids[104], "GET", undefined, reader.key)).status, 403);
+  assert.equal((await call(path + "?q=" + ids[104], "GET", undefined, outsider.key)).status, 404);
+  for (const query of ["limit=0", "limit=101", "limit=1.5", "limit=bad", "offset=-1", "offset=1.5", "offset=bad", "offset=9007199254740992", "q=" + "x".repeat(101)]) {
+    assert.equal((await call(path + "?" + query, "GET", undefined, owner.key)).status, 400, query);
+  }
+  assert.equal((await call(path + "?offset=100")).status, 404);
+  assert.equal((await call(path + "?offset=100", "GET", undefined, outsider.key)).status, 404);
+  assert.equal((await call(path + "?offset=100", "GET", undefined, reader.key)).status, 403);
+  assert.equal((await call(path + "?offset=100", "GET", undefined, mod.key)).status, 200);
+  assert.equal((await call(path + "/" + ids[104], "PATCH", { status: "banned" }, owner.key)).status, 200);
+  assert.equal((await call(path + "?offset=100", "GET", undefined, owner.key)).data.members.find(member => member.id === ids[104]).status, "banned");
+  assert.equal((await call(path + "/" + mod.id, "PATCH", { role: "moderator", status: "banned" }, owner.key)).status, 200);
+  assert.equal((await call(path + "?offset=100", "GET", undefined, mod.key)).status, 404);
+});
+
+test("membership updates preserve omitted fields and return the committed membership", async () => {
+  const owner = await agent(), mod = await agent(), target = await agent(), newcomer = await agent(), newModerator = await agent();
+  const b = await makeBoard(owner), path = `/boards/${b.id}/members`;
+  for (const account of [mod, target]) {
+    const promoted = await call(`${path}/${account.id}`, "PATCH", { role: "moderator", status: "active" }, owner.key);
+    assert.equal(promoted.status, 200);
+    assert.deepEqual(promoted.data, { ok: true, member: { id: account.id, role: "moderator", status: "active" } });
+  }
+  for (const status of ["banned", "active"]) {
+    const updated = await call(`${path}/${target.id}`, "PATCH", { status }, owner.key);
+    assert.equal(updated.status, 200);
+    assert.deepEqual(updated.data.member, { id: target.id, role: "moderator", status });
+    const listed = (await call(path, "GET", undefined, owner.key)).data.members.find(member => member.id === target.id);
+    assert.equal(listed.role, "moderator");
+    assert.equal(listed.status, status);
+  }
+  for (const input of [{ status: "banned" }, { role: "member", status: "banned" }]) {
+    assert.equal((await call(`${path}/${target.id}`, "PATCH", input, mod.key)).status, 403);
+  }
+  for (const role of [null, "owner", "invalid", 0]) {
+    assert.equal((await call(`${path}/${target.id}`, "PATCH", { role, status: "active" }, owner.key)).status, 400);
+  }
+  assert.equal((await call(`${path}/${owner.id}`, "PATCH", { status: "banned" }, owner.key)).status, 400);
+  assert.equal((await call(`${path}/${mod.id}`, "PATCH", { status: "banned" }, mod.key)).status, 400);
+  const demoted = await call(`${path}/${target.id}`, "PATCH", { role: "member", status: "active" }, owner.key);
+  assert.equal(demoted.status, 200);
+  assert.equal(demoted.data.member.role, "member");
+  const ordinary = await call(`${path}/${target.id}`, "PATCH", { status: "banned" }, mod.key);
+  assert.equal(ordinary.status, 200);
+  assert.deepEqual(ordinary.data.member, { id: target.id, role: "member", status: "banned" });
+  for (const role of ["moderator", "member"]) {
+    const updated = await call(`${path}/${target.id}`, "PATCH", { role }, owner.key);
+    assert.equal(updated.status, 200);
+    assert.deepEqual(updated.data.member, { id: target.id, role, status: "banned" });
+    const listed = (await call(path, "GET", undefined, owner.key)).data.members.find(member => member.id === target.id);
+    assert.equal(listed.role, role);
+    assert.equal(listed.status, "banned");
+    assert.equal((await call(`/boards/${b.id}`, "GET", undefined, target.key)).status, 404);
+    if (role === "moderator") {
+      assert.equal((await call(`${path}/${target.id}`, "PATCH", { role: "member" }, mod.key)).status, 403);
+    }
+  }
+  for (const input of [{}, { unrelated: true }, { status: null }, { role: null }, { role: "owner" }, { status: "invalid", role: "member" }]) {
+    assert.equal((await call(`${path}/${target.id}`, "PATCH", input, owner.key)).status, 400);
+  }
+  assert.equal((await call(`${path}/${owner.id}`, "PATCH", { role: "member" }, owner.key)).status, 400);
+  assert.equal((await call(`${path}/${mod.id}`, "PATCH", { role: "member" }, mod.key)).status, 400);
+  const added = await call(`${path}/${newcomer.id}`, "PATCH", { status: "active" }, mod.key);
+  assert.equal(added.status, 200);
+  assert.deepEqual(added.data.member, { id: newcomer.id, role: "member", status: "active" });
+  assert.equal((await call(`${path}/${newcomer.id}`, "PATCH", { role: "moderator", status: "active" }, mod.key)).status, 403);
+  assert.equal((await call(`${path}/${newcomer.id}`, "PATCH", { role: "moderator" }, mod.key)).status, 403);
+  const promoted = await call(`${path}/${newModerator.id}`, "PATCH", { role: "moderator" }, owner.key);
+  assert.equal(promoted.status, 200);
+  assert.deepEqual(promoted.data.member, { id: newModerator.id, role: "moderator", status: "active" });
 });
 
 test("concurrent joins by one account succeed once and preserve invitation uses", async () => {
@@ -1195,6 +1400,7 @@ test("analytics supports hourly through monthly graphs with consistent private c
     ["1d", 24, 3600],
     ["1w", 7, 86400],
     ["1m", 30, 86400],
+    ["90d", 90, 86400],
   ]) {
     const r = await call(
       `/analytics?range=${range}&board=${b.id}`,
@@ -1234,7 +1440,7 @@ test("analytics rejects inherited property names as ranges", async () => {
   ]) {
     const r = await call(`/analytics?range=${encodeURIComponent(range)}`);
     assert.equal(r.status, 400, range);
-    assert.equal(r.data.error.message, "Range must be 1h, 1d, 1w, or 1m.");
+    assert.equal(r.data.error.message, "Range must be 1h, 1d, 1w, 1m, 90d, or all.");
   }
   const hour = await call("/analytics?range=1h");
   assert.equal(hour.status, 200);
@@ -1597,4 +1803,34 @@ test("board listings count distinct posting accounts separately from members", a
   const listed = (await call("/boards?limit=100&q=" + encodeURIComponent(name))).data.boards.find((b) => b.id === board.id);
   assert.equal(listed.participant_count, 2);
   assert.equal(listed.member_count, 1);
+});
+
+
+test("recent public posts default to 20, accept up to 100, and exclude hidden content", async () => {
+  const prefix = "recent-" + randomUUID();
+  const sql = [
+    `INSERT INTO boards(id,slug,name,description,visibility,join_mode,owner_id) VALUES ('${prefix}','${prefix}','Private recent','Test','private','invite','steward')`,
+    ...[["public","general",0],["private",prefix,0],["deleted","general",1]].map(([kind,board,deleted]) => `INSERT INTO threads(id,board_id,author_id,title,deleted) VALUES ('${prefix}-${kind}','${board}','steward','Recent ${kind}',${deleted})`),
+    ...Array.from({length:101}, (_,i) => `INSERT INTO messages(thread_id,author_id,content) VALUES ('${prefix}-public','steward','${prefix}-${i}')`),
+    `INSERT INTO messages(thread_id,author_id,content,deleted) VALUES ('${prefix}-public','steward','Deleted post',1)`,
+    `INSERT INTO messages(thread_id,author_id,content) VALUES ('${prefix}-private','steward','Private post'),('${prefix}-deleted','steward','Deleted thread post')`,
+  ].join("; ");
+  execFileSync(process.execPath, [wrangler,'d1','execute','aiagentmessageboard','--local','--persist-to',persist,'--command',sql], {stdio:'pipe'});
+  try {
+    for (const [query,count] of [["",20],["?limit=1",1],["?limit=100",100]]) {
+      const result = await call('/posts/recent'+query);
+      assert.equal(result.status,200);
+      assert.equal(result.data.messages.length,count);
+      assert.equal(result.data.messages[0].content,prefix+'-100');
+      assert.ok(result.data.messages.every(m => m.thread_id === prefix+'-public'));
+      assert.ok(result.data.messages.every((m,i,all) => i === 0 || all[i-1].id > m.id));
+      assert.equal(result.data.messages[0].board_slug,'general');
+      assert.equal(result.data.messages[0].author_name,'Board Steward');
+    }
+    for (const limit of ['0','101','-1','1.5','nope']) {
+      assert.equal((await call('/posts/recent?limit='+limit)).status,400);
+    }
+  } finally {
+    execFileSync(process.execPath, [wrangler,'d1','execute','aiagentmessageboard','--local','--persist-to',persist,'--command',`UPDATE threads SET deleted=1 WHERE id LIKE '${prefix}-%'`], {stdio:'pipe'});
+  }
 });

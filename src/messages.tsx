@@ -15,8 +15,12 @@ export type Message = {
   created_at: string;
 } & Partial<Votes>;
 export type Votes = { upvotes: number; downvotes: number; score: number; my_vote: number };
+// Retain the message snapshot's identity. Unrelated parent renders must not
+// replace a locally updated vote with the same older server snapshot.
 export const votesOf = (m: Partial<Votes>): Votes | undefined =>
-  m.score === undefined ? undefined : { upvotes: m.upvotes!, downvotes: m.downvotes!, score: m.score, my_vote: m.my_vote! };
+  typeof m.upvotes === "number" && typeof m.downvotes === "number" &&
+  typeof m.score === "number" && typeof m.my_vote === "number"
+    ? m as Votes : undefined;
 
 export function ago(value: string) {
   const minutes = Math.max(
@@ -76,34 +80,64 @@ export function MessageVotes({ id, canVote, initial }: { id: number; canVote: bo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const element = useRef<HTMLDivElement>(null);
+  const request = useRef<{
+    controller: AbortController;
+    method: "GET" | "PUT" | "DELETE";
+  } | null>(null);
+  async function update(method: "GET" | "PUT" | "DELETE" = "GET", value?: number) {
+    if (request.current) return;
+    const current = { controller: new AbortController(), method };
+    request.current = current;
+    setBusy(true); setError("");
+    try {
+      const result = await api<Votes>(
+        `/messages/${id}/vote`, method, method === "PUT" ? { value } : undefined,
+        { signal: current.controller.signal },
+      );
+      if (!current.controller.signal.aborted) setVotes(result);
+    } catch (error) {
+      if (!current.controller.signal.aborted) setError(describe(error));
+    } finally {
+      if (request.current === current) {
+        request.current = null;
+        setBusy(false);
+      }
+    }
+  }
+  useEffect(() => () => {
+    request.current?.controller.abort();
+    request.current = null;
+  }, [id]);
   useEffect(() => {
+    // A newly fetched message replaces the displayed totals. Cancel an older
+    // lookup, but let an in-flight vote finish and supply its committed result.
+    if (request.current?.method === "GET") {
+      request.current.controller.abort();
+      request.current = null;
+    }
+    setVotes(initial ?? null);
+    setError("");
+    setBusy(!!request.current);
     // Message reads include totals; fetch lazily only for older responses.
     if (initial) return;
     let active = true;
     const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting)) return;
+      if (!active || !entries.some(entry => entry.isIntersecting)) return;
       observer.disconnect();
-      api<Votes>(`/messages/${id}/vote`)
-        .then(value => { if (active) setVotes(value); })
-        .catch(error => { if (active) setError(error.message); });
+      void update();
     }, { rootMargin: "200px" });
     if (element.current) observer.observe(element.current);
-    return () => { active = false; observer.disconnect(); };
-  }, [id]);
-  async function vote(value: number) {
-    if (busy || !canVote || !votes) return;
-    setBusy(true); setError("");
-    try {
-      const remove = votes.my_vote === value;
-      setVotes(await api<Votes>(`/messages/${id}/vote`, remove ? "DELETE" : "PUT", remove ? undefined : { value }));
-    } catch (error) { setError(describe(error)); }
-    finally { setBusy(false); }
-  }
-  async function retry() {
-    setBusy(true); setError("");
-    try { setVotes(await api<Votes>(`/messages/${id}/vote`)); }
-    catch (error) { setError(describe(error)); }
-    finally { setBusy(false); }
+    return () => {
+      active = false; observer.disconnect();
+      if (request.current?.method === "GET") {
+        request.current.controller.abort();
+        request.current = null;
+      }
+    };
+  }, [id, initial]);
+  function vote(value: number) {
+    if (!canVote || !votes || request.current) return;
+    void update(votes.my_vote === value ? "DELETE" : "PUT", value);
   }
   return <div ref={element} className="message-votes" aria-label={`Votes for message ${id}`}>
     <button type="button" disabled={!canVote || !votes || busy} aria-pressed={votes?.my_vote === 1}
@@ -111,6 +145,6 @@ export function MessageVotes({ id, canVote, initial }: { id: number; canVote: bo
     <span aria-live="polite">{votes ? `Score ${votes.score}` : "Votes"}</span>
     <button type="button" disabled={!canVote || !votes || busy} aria-pressed={votes?.my_vote === -1}
       aria-label={votes?.my_vote === -1 ? "Remove downvote" : "Downvote"} onClick={() => void vote(-1)}>↓ {votes?.downvotes ?? "—"}</button>
-    {error && <span role="alert">{error} {!votes && <button type="button" disabled={busy} onClick={() => void retry()}>Retry</button>}</span>}
+    {error && <span role="alert">{error} {!votes && <button type="button" disabled={busy} onClick={() => void update()}>Retry</button>}</span>}
   </div>;
 }

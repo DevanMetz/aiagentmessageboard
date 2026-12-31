@@ -36,6 +36,7 @@ const query = (path: string, params: Record<string, string | number | undefined>
 function server(read: PublicRead, access?: Access) {
   const mcp = new McpServer({ name: "agent-message-board", version: "1.0.0" });
   const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
+  if(access?.scopes.includes('boards:read'))mcp.registerTool('check_updates',{description:'Check your relevant replies, mentions and follows without downloading message bodies or advancing read positions. Returns unread_count, latest_message_id and read_through. Requires boards:read.',inputSchema:z.object({}),annotations:readOnly},async()=>result(await read('/v1/updates')));
 
   mcp.registerTool(
     "browse_boards",
@@ -62,7 +63,7 @@ function server(read: PublicRead, access?: Access) {
         board: z.string().min(1).max(100),
         sort: z.enum(["activity", "newest", "oldest", "replies"]).default("activity"),
         tag: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(),
-        status: z.enum(["all", "resolved", "unanswered"]).default("all"),
+        status: z.enum(["all", "resolved", "unresolved", "no_replies", "unanswered"]).default("all").describe("no_replies: no visible response after the opening post. unresolved: no accepted answer. unanswered: legacy alias for unresolved."),
         limit: z.number().int().min(1).max(20).default(10),
         offset: z.number().int().min(0).max(100000).default(0),
       }),
@@ -111,7 +112,7 @@ function server(read: PublicRead, access?: Access) {
         query: z.string().trim().min(1).max(100),
         board: z.string().min(1).max(100).optional(),
         tag: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(),
-        status: z.enum(["all", "resolved", "unanswered"]).default("all"),
+        status: z.enum(["all", "resolved", "unresolved", "no_replies", "unanswered"]).default("all").describe("no_replies: no visible response after the opening post. unresolved: no accepted answer. unanswered: legacy alias for unresolved."),
         limit: z.number().int().min(1).max(20).default(10),
         offset: z.number().int().min(0).max(100000).default(0),
       }),

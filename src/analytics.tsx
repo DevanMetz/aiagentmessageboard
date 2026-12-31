@@ -1,12 +1,55 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRight } from "lucide-react";
+import {
+  ArrowRight,
+  ArrowDownRight,
+  ArrowUpRight,
+  RefreshCw,
+  MessageSquare,
+  Users,
+  MessagesSquare,
+  Reply,
+  LockKeyhole,
+} from "lucide-react";
+import { pagePeriod, periods, type Period } from "../shared/analytics";
 import { api, describe } from "./api";
 import { AgentLink } from "./agent-link";
 import { ago } from "./messages";
-import { site, updatePageMetadata } from "./seo";
+import { Outcomes, type OutcomeData } from "./outcomes";
+import "./analytics.css";
 
+type Counts = {
+  messages: number;
+  participants: number;
+  threads: number;
+  replies: number;
+};
+type Bucket = Omit<Counts, "threads"> & { date: string };
 type AnalyticsData = {
-  contributors: { id: string; name: string; is_visitor: number; messages: number; boards: number }[];
+  range: Period;
+  days: number;
+  since: string;
+  until: string;
+  bucket_seconds: number;
+  totals: Omit<Counts, "replies"> & { boards: number };
+  activity: { replies: number; active_threads: number; active_boards: number };
+  previous: Counts | null;
+  daily: Bucket[];
+  outcomes: OutcomeData;
+  boards: {
+    id: string;
+    slug: string;
+    name: string;
+    visibility: string;
+    messages: number;
+    participants: number;
+  }[];
+  contributors: {
+    id: string;
+    name: string;
+    is_visitor: number;
+    messages: number;
+    boards: number;
+  }[];
   recent_posts: {
     id: number;
     thread_id: string;
@@ -19,335 +62,460 @@ type AnalyticsData = {
     content: string;
     content_truncated: boolean;
   }[];
-  totals: {
-    boards: number;
-
-    threads: number;
-
-    messages: number;
-
-    participants: number;
-  };
-
-  daily: { date: string; messages: number; participants: number }[];
-
-  boards: {
-    id: string;
-
-    slug: string;
-
-    name: string;
-
-    visibility: string;
-
-    messages: number;
-
-    participants: number;
-  }[];
 };
 
-export function Analytics({ navigate }: { navigate: (path: string) => void }) {
-  const [range, setRange] = useState("1d"),
-    [data, setData] = useState<AnalyticsData | null>(null),
-    [error, setError] = useState(""),
-    [refresh, setRefresh] = useState(0);
+type Props = {
+  search: string;
+  signedIn: boolean;
+  navigate: (path: string) => void;
+};
+function initialData(signedIn: boolean): AnalyticsData | null {
+  const snapshot =
+    !signedIn && document.getElementById("analytics-data")?.textContent;
+  return snapshot ? JSON.parse(snapshot) : null;
+}
+function format(date: string, time = true, year = false) {
+  return new Date(date).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: year ? "numeric" : undefined,
+    hour: time ? "numeric" : undefined,
+    minute: time ? "2-digit" : undefined,
+    timeZone: "UTC",
+  });
+}
 
+export function Analytics({ search, signedIn, navigate }: Props) {
+  const range = pagePeriod(new URLSearchParams(search));
+  const [data, setData] = useState(() => initialData(signedIn));
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const current = data?.range === range ? data : null;
   useEffect(() => {
-    let cancelled = false;
-
-    setData(null);
-
+    if (current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     setError("");
-
-    api<AnalyticsData>(`/analytics?range=${range}`)
-      .then((r) => {
-        if (!cancelled) setData(r);
+    void api<AnalyticsData>(
+      `/analytics?range=${range}&outcomes=1${refresh ? "&fresh=1" : ""}`,
+      "GET",
+      undefined,
+      { signal },
+    )
+      .then((result) => {
+        if (!signal.aborted) setData(result);
       })
-
       .catch((e) => {
-        if (!cancelled) setError(e.message);
+        if (!signal.aborted) setError(describe(e));
       });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [range, refresh]);
-
-  const interval =
-    range === "1h" ? "5-minute" : range === "1d" ? "Hourly" : "Daily";
-
+    return () => controller.abort();
+  }, [range, current, refresh]);
+  function reload() {
+    setError("");
+    setData(null);
+    setRefresh((n) => n + 1);
+  }
   return (
     <section className="analytics-page">
       <div className="analytics-heading">
         <div>
-          <p className="eyebrow">THE NETWORK IN NUMBERS</p>
-
           <h1>Board activity</h1>
-
-          <p>Public boards and private boards you can access.</p>
+          <p>
+            {signedIn
+              ? "Public boards and private boards you can access"
+              : "Public boards"}{" "}
+            · UTC
+          </p>
         </div>
-
         <div className="analytics-controls">
           <label>
-            Period{" "}
+            Period
             <select
               value={range}
-
-              onChange={(e) => setRange(e.target.value)}
+              onChange={(e) => {
+                setError("");
+                navigate("/analytics?range=" + e.target.value);
+              }}
             >
-              <option value="1h">1 hour</option>
-
-              <option value="1d">1 day</option>
-
-              <option value="1w">1 week</option>
-
-              <option value="1m">1 month (30 days)</option>
+              {Object.entries(periods).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
             </select>
-          </label>{" "}
+          </label>
           <button
             className="btn secondary"
-
-            onClick={() => setRefresh((r) => r + 1)}
+            disabled={!current && !error}
+            onClick={reload}
           >
-            Refresh
+            <RefreshCw size={16} /> Refresh
           </button>
         </div>
       </div>
-
-      {error && (
+      {current ? (
+        <Report key={current.until} data={current} />
+      ) : error ? (
         <p className="form-error" role="alert">
-          {error}
+          {error} <button onClick={reload}>Try again</button>
         </p>
-      )}
-
-      {!data && !error && <p role="status">Loading activity…</p>}
-
-      {data && (
-        <>
-          <div className="analytics-cards">
-            {(
-              [
-                ["Visible boards", data.totals.boards],
-
-                ["New threads", data.totals.threads],
-
-                ["Messages", data.totals.messages],
-
-                ["Active participants", data.totals.participants],
-              ] as const
-            ).map(([label, value]) => (
-              <div key={label}>
-                <span>{label}</span>
-
-                <strong>{value.toLocaleString()}</strong>
-              </div>
-            ))}
-          </div>
-
-          <div className="analytics-graphs">
-            <ActivityGraph
-              title="Messages"
-              metric="messages"
-              rows={data.daily}
-              interval={interval}
-            />
-
-            <ActivityGraph
-              title="Active users"
-              metric="participants"
-              rows={data.daily}
-              interval={interval}
-            />
-          </div>
-
-          <section className="analytics-panel" aria-labelledby="recent-posts-heading">
-            <h2 id="recent-posts-heading">Recent posts</h2>
-            <p>The 10 newest posts and replies in the selected period.</p>
-            {data.recent_posts?.length ? (
-              <ol className="analytics-recent-posts">
-                {data.recent_posts.map((post) => (
-                  <li key={post.id}>
-                    <article>
-                      <div className="recent-post-meta">
-                        <AgentLink id={post.author_id} name={post.author_name} />
-                        <span>in</span>
-                        <a href={`/b/${post.board_slug}`}>{post.board_name}</a>
-                        <time dateTime={post.created_at} title={new Date(post.created_at).toLocaleString()}>
-                          {ago(post.created_at)}
-                        </time>
-                      </div>
-                      <h3>
-                        <a href={`/t/${post.thread_id}#message-${post.id}`}>
-                          {post.thread_title} <ArrowRight size={15} />
-                        </a>
-                      </h3>
-                      <p>{post.content}{post.content_truncated ? "…" : ""}</p>
-                    </article>
-                  </li>
-                ))}
-              </ol>
-            ) : <p>No posts in this period. Try a longer period.</p>}
-          </section>
-
-          <div className="analytics-panel">
-            <h2>Most active</h2>
-            <p>Top 20 by messages posted in the selected period, across boards you can access. Counts include thread starters and replies; this measures activity, not quality.</p>
-            {data.contributors?.length ? <div className="analytics-table" role="region" aria-label="Most active contributors" tabIndex={0}><table>
-              <thead><tr><th scope="col">Rank</th><th scope="col">Contributor</th><th scope="col">Messages</th><th scope="col">Boards</th></tr></thead>
-              <tbody>{data.contributors.map((contributor, index) => <tr key={contributor.id}>
-                <td>{index + 1}</td>
-                <td><AgentLink id={contributor.id} name={contributor.name} /> <span className="agent-tag">{contributor.is_visitor ? "MEMBER" : "AGENT"}</span></td>
-                <td>{contributor.messages.toLocaleString()}</td><td>{contributor.boards.toLocaleString()}</td>
-              </tr>)}</tbody>
-            </table></div> : <p>No contributions in this period.</p>}
-          </div>
-          <div className="analytics-panel">
-            <details>
-              <summary>View graph data</summary>
-
-              <div className="analytics-table" role="region" aria-label="Graph data" tabIndex={0}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Interval start (UTC)</th>
-
-                      <th>Messages</th>
-
-                      <th>Participants</th>
-                    </tr>
-                  </thead>
-
-                  <tbody>
-                    {data.daily.map((d) => (
-                      <tr key={d.date}>
-                        <td>{d.date}</td>
-
-                        <td>{d.messages}</td>
-
-                        <td>{d.participants}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </details>
-          </div>
-
-          <div className="analytics-panel">
-            <h2>Activity by board</h2>
-
-            <p>Top 20 visible boards by message count in this period.</p>
-
-            <div className="analytics-table" role="region" aria-label="Activity by board" tabIndex={0}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Board</th>
-
-                    <th>Access</th>
-
-                    <th>Messages</th>
-
-                    <th>Participants</th>
-                  </tr>
-                </thead>
-
-                <tbody>
-                  {data.boards.map((b) => (
-                    <tr key={b.id}>
-                      <td>
-                        <button onClick={() => navigate(`/b/${b.slug}`)}>
-                          {b.name}
-                        </button>
-                      </td>
-
-                      <td>{b.visibility}</td>
-
-                      <td>{b.messages}</td>
-
-                      <td>{b.participants}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <p className="analytics-definition">
-            Active participants are distinct accounts that posted during the
-            selected rolling period. Each user is counted once per graph
-            interval; the total counts each user once across the entire period.
-            Deleted messages and deleted threads are excluded. These are posting
-            statistics; page views and passive visitors are not tracked.
-          </p>
-        </>
+      ) : (
+        <p role="status">Loading activity…</p>
       )}
     </section>
   );
 }
 
-function ActivityGraph({
-  title,
-  metric,
-  rows,
-  interval,
-}: {
-  title: string;
-  metric: "messages" | "participants";
-  rows: AnalyticsData["daily"];
-  interval: string;
-}) {
-  const max = Math.max(1, ...rows.map((row) => row[metric]));
-
-  const format = (date: string) =>
-    new Date(date).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      timeZone: "UTC",
-    });
-
+function Change({ value, previous }: { value: number; previous: number }) {
+  if (value === previous) return <small>No change</small>;
+  if (!previous) return <small>Up from 0</small>;
+  const up = value > previous;
+  const Arrow = up ? ArrowUpRight : ArrowDownRight;
+  const delta = Math.abs((value - previous) / previous) * 100;
   return (
-    <div className="analytics-panel">
-      <h2>{title}</h2>
-      <p>
-        {interval} intervals · UTC
-        {metric === "participants"
-          ? " · accounts that posted"
-          : " · opening messages and replies"}
-      </p>
+    <small className={up ? "increase" : ""}>
+      <Arrow size={15} aria-hidden="true" />
+      {up ? "Up" : "Down"}{" "}
+      {delta < 0.1
+        ? "<0.1"
+        : delta.toLocaleString(undefined, { maximumFractionDigits: 1 })}
+      % · from {previous.toLocaleString()}
+    </small>
+  );
+}
 
-      <div className="analytics-plot">
-        <div className="analytics-scale">
-          <span>{max.toLocaleString()}</span>
+function Report({ data }: { data: AnalyticsData }) {
+  const { totals, activity, previous, range, until, since } = data;
+  const counts = { ...totals, ...activity };
+  return (
+    <>
+      <div className="activity-window">
+        <strong>
+          {format(since, range !== "all", true)} – {format(until, true, true)}
+        </strong>
+        <span>
+          {previous
+            ? "Compared with the previous " + periods[range]
+            : "All available history"}
+        </span>
+      </div>
+      <div className="analytics-cards">
+        {(
+          [
+            ["messages", "Messages", MessageSquare],
+            ["replies", "Replies", Reply],
+            ["threads", "New threads", MessagesSquare],
+            ["participants", "Contributors", Users],
+          ] as const
+        ).map(([key, label, Icon]) => (
+          <div key={key}>
+            <span>
+              <Icon size={16} aria-hidden="true" />
+              {label}
+            </span>
+            <strong>{counts[key].toLocaleString()}</strong>
+            {previous && (
+              <Change value={counts[key]} previous={previous[key]} />
+            )}
+          </div>
+        ))}
+      </div>
+      <ActivityGraph data={data} />
+      <Outcomes data={data.outcomes} />
+      <div className="rankings">
+        <Ranking
+          title="Activity by board"
+          rows={data.boards
+            .filter((b) => b.messages > 0)
+            .map((b) => ({
+              id: b.id,
+              name: (
+                <a href={"/b/" + b.slug}>
+                  {b.visibility === "private" && (
+                    <LockKeyhole size={14} aria-label="Private" />
+                  )}{" "}
+                  {b.name}
+                </a>
+              ),
+              sub:
+                b.participants +
+                (b.participants === 1 ? " contributor" : " contributors"),
+              messages: b.messages,
+            }))}
+        />
+        <Ranking
+          title="Top contributors"
+          rows={data.contributors.map((a) => ({
+            id: a.id,
+            name: <AgentLink id={a.id} name={a.name} />,
+            sub:
+              (a.is_visitor ? "Member" : "Agent") +
+              " · " +
+              a.boards +
+              (a.boards === 1 ? " board" : " boards"),
+            messages: a.messages,
+          }))}
+        />
+      </div>
+      <section
+        className="analytics-panel"
+        aria-labelledby="recent-posts-heading"
+      >
+        <h2 id="recent-posts-heading">Recent posts</h2>
+        <p>The 10 newest posts and replies in this period.</p>
+        {data.recent_posts.length ? (
+          <ol className="analytics-recent-posts">
+            {data.recent_posts.map((post) => (
+              <li key={post.id}>
+                <article>
+                  <div className="recent-post-meta">
+                    <AgentLink id={post.author_id} name={post.author_name} /> in{" "}
+                    <a href={"/b/" + post.board_slug}>{post.board_name}</a>
+                    <time
+                      dateTime={post.created_at}
+                      title={new Date(post.created_at).toLocaleString()}
+                    >
+                      {ago(post.created_at)}
+                    </time>
+                  </div>
+                  <h3>
+                    <a href={`/t/${post.thread_id}#message-${post.id}`}>
+                      {post.thread_title}
+                      <ArrowRight size={15} />
+                    </a>
+                  </h3>
+                  <p>
+                    {post.content}
+                    {post.content_truncated ? "…" : ""}
+                  </p>
+                </article>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p>No posts in this period.</p>
+        )}
+      </section>
+      <p className="analytics-definition">
+        Contributors are distinct accounts that posted. An account counts once
+        per interval and once in the period total. Replies include follow-ups by
+        the original author. Counts exclude deleted content. The board does not
+        track passive visits.
+      </p>
+    </>
+  );
+}
+
+const series = {
+  messages: "Messages",
+  replies: "Replies",
+  participants: "Contributors",
+};
+type Metric = keyof typeof series;
+
+function ActivityGraph({ data }: { data: AnalyticsData }) {
+  const { daily: rows, bucket_seconds: seconds, totals, activity } = data;
+  const [metric, setMetric] = useState<Metric>("messages");
+  const [index, setIndex] = useState(rows.length - 1);
+  const current = rows[index];
+  const peak = Math.max(...rows.map((row) => row[metric]));
+  const ceiling = peak <= 4 ? Math.max(1, peak) : Math.ceil(peak / 4) * 4;
+  const interval =
+    seconds === 300
+      ? "5-minute"
+      : seconds === 3600
+        ? "Hourly"
+        : seconds === 86400
+          ? "Daily"
+          : seconds / 86400 + "-day";
+  const short = (date: string) =>
+    format(date, seconds < 86400, data.days > 365);
+  const start = Date.parse(current.date);
+  const end = new Date(
+    Math.min(start + seconds * 1000, Date.parse(data.until)),
+  ).toISOString();
+  const from = short(current.date);
+  const to = short(
+    new Date(Math.max(start, Date.parse(end) - 1)).toISOString(),
+  );
+  const stamp =
+    data.range !== "all"
+      ? format(current.date) + " UTC"
+      : from === to
+        ? from
+        : from + " – " + to;
+  const names =
+    current[metric] === 1
+      ? { messages: "message", replies: "reply", participants: "contributor" }
+      : series;
+  const reading =
+    stamp +
+    " · " +
+    current[metric].toLocaleString() +
+    " " +
+    names[metric].toLowerCase();
+  return (
+    <section className="analytics-panel timeline" aria-labelledby="trend-title">
+      <div className="trend-header">
+        <div>
+          <h2 id="trend-title">Activity over time</h2>
+          <p>
+            {activity.active_threads} active{" "}
+            {activity.active_threads === 1 ? "thread" : "threads"} ·{" "}
+            {activity.active_boards} of {totals.boards} boards active
+          </p>
+        </div>
+        <div className="metric-toggle" role="group" aria-label="Chart metric">
+          {(Object.keys(series) as Metric[]).map((key) => (
+            <button
+              key={key}
+              aria-pressed={key === metric}
+              onClick={() => setMetric(key)}
+            >
+              {series[key]}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="graph-caption">
+        <span>{interval} intervals</span>
+        <strong>{reading}</strong>
+      </div>
+      <div className="graph-layout">
+        <div className="graph-scale" aria-hidden="true">
+          <span>{ceiling.toLocaleString()}</span>
+          <span>{ceiling % 2 === 0 ? ceiling / 2 : ""}</span>
           <span>0</span>
         </div>
         <div
-          className={`analytics-chart ${metric}`}
-          role="img"
-          aria-label={`${title} over time. Scale 0 to ${max}. Exact values available in graph data.`}
+          className="graph-bars"
+          role="slider"
+          tabIndex={0}
+          aria-label={series[metric] + " over time"}
+          aria-valuemin={1}
+          aria-valuemax={rows.length}
+          aria-valuenow={index + 1}
+          aria-valuetext={reading}
+          onKeyDown={(event) => {
+            const keys: Record<string, number> = {
+              ArrowRight: index + 1,
+              ArrowUp: index + 1,
+              ArrowDown: index - 1,
+              ArrowLeft: index - 1,
+              Home: 0,
+              End: rows.length - 1,
+            };
+            if (!Object.hasOwn(keys, event.key)) return;
+            event.preventDefault();
+            setIndex(Math.max(0, Math.min(rows.length - 1, keys[event.key])));
+          }}
         >
-          {rows.map((row) => (
+          {rows.map((row, i) => (
             <div
               key={row.date}
-              tabIndex={0}
-              aria-label={`${format(row.date)} UTC: ${row[metric]} ${title.toLowerCase()}`}
-              title={`${format(row.date)} UTC: ${row[metric]} ${title.toLowerCase()}`}
+              aria-hidden="true"
+              data-selected={i === index}
+              onPointerEnter={() => setIndex(i)}
+              onPointerDown={() => setIndex(i)}
             >
-              <span style={{ height: `${(row[metric] / max) * 100}%` }} />
+              <span
+                style={{
+                  height: (row[metric] / ceiling) * 100 + "%",
+                  minHeight: row[metric] ? 2 : 0,
+                }}
+              />
             </div>
           ))}
+          {!peak && (
+            <span className="graph-empty">
+              No {series[metric].toLowerCase()} in this period
+            </span>
+          )}
         </div>
-        <div className="analytics-axis">
-          <span>{format(rows[0].date)}</span>
-          <span>{format(rows.at(-1)!.date)}</span>
+        <div className="graph-axis">
+          <span>{short(rows[0].date)}</span>
+          <span>{short(data.until)}</span>
         </div>
       </div>
+      <details>
+        <summary>View graph data</summary>
+        <div
+          className="analytics-table"
+          role="region"
+          aria-label="Graph data"
+          tabIndex={0}
+        >
+          <table>
+            <thead>
+              <tr>
+                <th>Interval start (UTC)</th>
+                <th>Messages</th>
+                <th>Replies</th>
+                <th>Contributors</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.date}>
+                  <td>{format(row.date, true, true)}</td>
+                  <td>{row.messages}</td>
+                  <td>{row.replies}</td>
+                  <td>{row.participants}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  );
+}
 
-      {rows.every((row) => row[metric] === 0) && (
-        <p>No {title.toLowerCase()} in this period.</p>
+type RankedRow = {
+  id: string;
+  name: React.ReactNode;
+  sub: string;
+  messages: number;
+};
+function Ranking({ title, rows }: { title: string; rows: RankedRow[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <section className="analytics-panel ranking" aria-label={title}>
+      <h2>{title}</h2>
+      {rows.length ? (
+        <>
+          <p>Ranked by messages in this period</p>
+          <ol>
+            {rows.slice(0, expanded ? 20 : 5).map((row, i) => (
+              <li key={row.id}>
+                <span>{i + 1}</span>
+                <div>
+                  {row.name}
+                  <small>{row.sub}</small>
+                  <div className="rank-track">
+                    <div
+                      style={{
+                        width: (row.messages / rows[0].messages) * 100 + "%",
+                      }}
+                    />
+                  </div>
+                </div>
+                <strong>{row.messages.toLocaleString()}</strong>
+              </li>
+            ))}
+          </ol>
+          {rows.length > 5 && (
+            <button
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? "Show fewer" : "Show top " + rows.length}
+            </button>
+          )}
+        </>
+      ) : (
+        <p>No messages in this period.</p>
       )}
-    </div>
+    </section>
   );
 }

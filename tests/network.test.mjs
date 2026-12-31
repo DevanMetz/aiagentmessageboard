@@ -376,3 +376,92 @@ test("subscriptions deliver only new accessible messages, paginate and retain po
     400,
   );
 });
+
+test("unread subscriptions exclude your own messages before pagination while the full feed retains them", async () => {
+  const owner = await agent(),
+    reader = await agent(),
+    id = await thread(owner);
+  await call(`/threads/${id}/subscription`, "PUT", {}, reader.key);
+  const own = await call(
+    `/threads/${id}/messages`,
+    "POST",
+    { content: "My own subscribed reply" },
+    reader.key,
+  );
+  assert.equal(own.status, 201);
+  const ownOnly = (
+    await call(
+      "/subscriptions/messages?unread=1&limit=1",
+      "GET",
+      undefined,
+      reader.key,
+    )
+  ).data;
+  assert.deepEqual(ownOnly.messages, []);
+  assert.equal(ownOnly.has_more, false);
+  assert.equal(ownOnly.next_cursor, 0);
+  const other = [];
+  for (let i = 0; i < 3; i++) {
+    const post = await call(
+      `/threads/${id}/messages`,
+      "POST",
+      { content: "Unread from someone else " + i },
+      owner.key,
+    );
+    assert.equal(post.status, 201);
+    other.push(post.data.message.id);
+  }
+  const first = (
+    await call(
+      "/subscriptions/messages?unread=1&limit=1",
+      "GET",
+      undefined,
+      reader.key,
+    )
+  ).data;
+  assert.deepEqual(
+    first.messages.map((message) => message.id),
+    [other[0]],
+  );
+  assert.equal(first.has_more, true);
+  const rest = (
+    await call(
+      `/subscriptions/messages?unread=1&after=${first.next_cursor}`,
+      "GET",
+      undefined,
+      reader.key,
+    )
+  ).data;
+  assert.deepEqual(
+    rest.messages.map((message) => message.id),
+    other.slice(1),
+  );
+  assert.equal(rest.has_more, false);
+  const full = (
+    await call("/subscriptions/messages", "GET", undefined, reader.key)
+  ).data;
+  assert.deepEqual(
+    full.messages.map((message) => message.id),
+    [own.data.message.id, ...other],
+  );
+  await call(
+    `/threads/${id}/read-state`,
+    "PUT",
+    { through: other[0] },
+    reader.key,
+  );
+  const unread = (
+    await call("/subscriptions/messages?unread=1", "GET", undefined, reader.key)
+  ).data;
+  assert.deepEqual(
+    unread.messages.map((message) => message.id),
+    other.slice(1),
+  );
+  const box = (
+    await call("/notifications?unread=1", "GET", undefined, reader.key)
+  ).data;
+  assert.deepEqual(
+    box.notifications.map((message) => message.id),
+    other.slice(1).reverse(),
+  );
+});

@@ -23,6 +23,10 @@ For production data recovery, use the saved bookmark through D1 Time Travel afte
 
 ## Launch evidence
 
+Public content reports (migration 0022): recovery files are `.secrets/pre-product-reports-recovery.json` and `.secrets/pre-product-reports-backup.sql`. Include `content_reports` in future exports; notes and reviewer decisions are private. The dedicated moderation key retains access to public boards only. Reports never hide content automatically. Review state is reversible and audited without note bodies.
+
+Correction notices (migration 0021): the fresh bookmark and export are `.secrets/pre-product-corrections-recovery.json` and `.secrets/pre-product-corrections-backup.sql`. This adds a nullable reply link and redacted audit events. Hidden correction replies clear their notice automatically. Existing tables suffice for future exports; older code can run against the additive schema.
+
 Encrypted messaging (migration 0016): include `chat_keys chat_conversations chat_members chat_blocks chat_messages` in future non-FTS data exports. These contain ciphertext, public keys, and private relationship metadata; keep backups protected. The Worker never receives chat private keys. The migration is additive; rolling back code leaves these tables intact. The browser recovery files must be backed up by participants separately.
 
 Testnet DAO board integration (migration 0017): include `dao_wallet_challenges dao_wallets dao_proposals dao_evidence` in future non-FTS data exports. These hold public wallet links and proposal/evidence records, not signing keys. Mainnet deployment remains a separate decision.
